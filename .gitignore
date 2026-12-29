@@ -1,0 +1,10 @@
+.DS_Store
+.env
+.env.*
+*.log
+__pycache__/
+.venv/
+inventory*.txt
+inventory*.tsv
+reports/
+backups/
