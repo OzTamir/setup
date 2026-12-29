@@ -1461,6 +1461,22 @@ setup_profile() {
     fi
 }
 
+setup_identity() {
+    local field reply file="$scratch/identity"
+    for field in name email; do
+        if ! setup_input "Git $field for new commits" 'Enter to skip'; then continue; fi
+        if [[ -n "$reply" ]]; then
+            git config --file "$file" "user.$field" "$reply" || return 1
+        fi
+    done
+    if [[ -s "$file" ]]; then
+        setup_create "$HOME/.gitconfig" 600 < "$file"
+    else
+        deferred=1
+        setup_remind 'Set your Git name and email before your first commit.'
+    fi
+}
+
 setup_brew_package() {
     local token=$1 type=$2 bundle=$3
     setup_check_package "$token" "$type" "$bundle" || return $?
@@ -1477,6 +1493,25 @@ setup_brew_package() {
         HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
             "$brew_bin" install "--$type" "$token"
     fi
+}
+
+# Pin new checkouts. Existing checkouts are user-owned and never reset.
+setup_checkout() {
+    local repo=$1 commit=$2 dest=$3 check=$4 temp
+    if [[ "$dest" != "$scratch/nvm" ]]; then setup_safe_parent "$dest" || return 11; fi
+    if [[ -f "$dest/$check" && ! -L "$dest" ]]; then return 0; fi
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        printf 'Incomplete existing directory %s. Please review it.\n' "$dest" >&2
+        return 1
+    fi
+    mkdir -p "${dest%/*}" || return 1
+    temp=$(mktemp -d "$scratch/git.XXXXXXXX") || return 1
+    /usr/bin/git -C "$temp" init -q &&
+        /usr/bin/git -C "$temp" remote add origin "https://github.com/$repo.git" &&
+        /usr/bin/git -C "$temp" fetch --quiet --depth=1 origin "$commit" &&
+        /usr/bin/git -C "$temp" checkout -q -B master "$commit" &&
+        [[ -f "$temp/$check" ]] &&
+        [[ ! -e "$dest" && ! -L "$dest" ]] && mv -n "$temp" "$dest" && [[ ! -e "$temp" ]]
 }
 
 setup_preferences_catalog() {
@@ -1999,6 +2034,27 @@ setup_local_bin() {
     setup_profile 'export PATH="$HOME/.local/bin:$PATH"'
 }
 
+setup_git_ignore() {
+    if git config --global --get core.excludesFile >/dev/null; then
+        printf '  Keeping the configured global excludes file.\n'
+        return 0
+    fi
+    # Git reads this path by default when core.excludesFile is unset.
+    setup_create "${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore" <<'IGNORE'
+.DS_Store
+Desktop.ini
+._*
+Thumbs.db
+.Spotlight-V100
+.Trashes
+node_modules/
+venv/
+*.pyc
+*.out
+.sass-cache/
+IGNORE
+}
+
 setup_store() {
     local bundle=$1 number=$2 reply
     if [[ -d "/Applications/$bundle" || -d "$HOME/Applications/$bundle" ]]; then
@@ -2016,6 +2072,112 @@ setup_store() {
     if mas get "$number"; then return 0; fi
     setup_remind "Check App Store sign-in or install $bundle at https://apps.apple.com/app/id$number"
     return 1
+}
+
+# Use one source line and per-feature markers so later selections keep their order.
+setup_shell_enable() {
+    local root="$HOME/.config/mac-setup"
+    setup_create "$root/init.zsh" <<'ZSH' || return 1
+_mac_setup_enabled="$HOME/.config/mac-setup/enabled"
+_mac_setup_plugins="$HOME/.oh-my-zsh/custom/plugins"
+if [[ -f "$_mac_setup_enabled/omz" && -r "$HOME/.oh-my-zsh/oh-my-zsh.sh" ]] && (( ! $+functions[omz] )); then
+    export ZSH="$HOME/.oh-my-zsh"
+    ZSH_THEME=""
+    typeset -gaU plugins
+    for _mac_setup_plugin in git macos z terraform; do
+        [[ -f "$_mac_setup_enabled/plugin-$_mac_setup_plugin" ]] && plugins+=("$_mac_setup_plugin")
+    done
+    unset _mac_setup_plugin
+    if [[ -f "$_mac_setup_enabled/plugin-suggest" && -r "$_mac_setup_plugins/zsh-autosuggestions/zsh-autosuggestions.plugin.zsh" ]]; then
+        plugins+=(zsh-autosuggestions)
+    fi
+    # Oh My Zsh runs compinit. Register extra completion functions before it starts.
+    if [[ -f "$_mac_setup_enabled/plugin-complete" && -d "$_mac_setup_plugins/zsh-completions/src" ]]; then
+        fpath+=("$_mac_setup_plugins/zsh-completions/src")
+    fi
+    source "$ZSH/oh-my-zsh.sh"
+fi
+if [[ -f "$_mac_setup_enabled/nvm" && -s "$HOME/.nvm/nvm.sh" ]] && (( ! $+functions[nvm] )); then
+    export NVM_DIR="$HOME/.nvm"
+    source "$NVM_DIR/nvm.sh"
+    [[ -s "$NVM_DIR/bash_completion" ]] && source "$NVM_DIR/bash_completion"
+fi
+if [[ -f "$_mac_setup_enabled/prompt" ]] && (( $+commands[starship] && ! $+functions[prompt_starship_precmd] )); then
+    eval "$(starship init zsh)"
+fi
+if [[ -f "$_mac_setup_enabled/plugin-highlight" && -r "$_mac_setup_plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" ]]; then
+    source "$_mac_setup_plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
+fi
+unset _mac_setup_enabled _mac_setup_plugins
+ZSH
+    setup_hook "$HOME/.zshrc" '[[ -r "$HOME/.config/mac-setup/init.zsh" ]] && source "$HOME/.config/mac-setup/init.zsh"' &&
+        setup_create "$root/enabled/$1" </dev/null
+}
+
+setup_shell_task() {
+    local custom="$HOME/.oh-my-zsh/custom/plugins"
+    case "$1" in
+        omz)
+            if [[ -f "$HOME/.zshrc" ]] && grep -Eq '^[[:space:]]*(source|[.])[[:space:]].*oh-my-zsh[.]sh' "$HOME/.zshrc"; then
+                printf 'Your .zshrc already loads Oh My Zsh. Keep its plugins or integrate the new ones manually.\n' >&2
+                return 1
+            fi
+            setup_checkout ohmyzsh/ohmyzsh aa66aabd6b64e90c66d9e177bcd0d8e01c0201a5 \
+                "$HOME/.oh-my-zsh" oh-my-zsh.sh || return 1 ;;
+        plugin-git|plugin-macos|plugin-z|plugin-terraform) ;;
+        plugin-suggest)
+            setup_checkout zsh-users/zsh-autosuggestions 85919cd1ffa7d2d5412f6d3fe437ebdbeeec4fc5 \
+                "$custom/zsh-autosuggestions" zsh-autosuggestions.plugin.zsh || return 1 ;;
+        plugin-complete)
+            setup_checkout zsh-users/zsh-completions 679bff94cdb7ff19cdc97b13dafdc1d57ff9fcca \
+                "$custom/zsh-completions" zsh-completions.plugin.zsh || return 1 ;;
+        plugin-highlight)
+            setup_checkout zsh-users/zsh-syntax-highlighting 018091c7374aaa1ff5dd352e9c180fbe3dcdab28 \
+                "$custom/zsh-syntax-highlighting" zsh-syntax-highlighting.zsh || return 1 ;;
+        prompt)
+            setup_create "$HOME/.config/starship.toml" <<'TOML' || return 1
+add_newline = false
+format = '$directory( $git_branch$python$nodejs$ruby$golang$rust$java$dotnet$php$deno$bun$elixir) $character'
+
+[directory]
+format = '[$path]($style)'
+truncation_length = 0
+truncate_to_repo = false
+
+[character]
+success_symbol = '[>](bold green)'
+error_symbol = '[>](bold red)'
+vimcmd_symbol = '[>](bold green)'
+
+[git_branch]
+format = '\[[$symbol$branch]($style)\]'
+[python]
+format = '\[[${symbol}${pyenv_prefix}(${version})(\($virtualenv\))]($style)\]'
+[nodejs]
+format = '\[[$symbol($version)]($style)\]'
+[ruby]
+format = '\[[$symbol($version)]($style)\]'
+[golang]
+format = '\[[$symbol($version)]($style)\]'
+[rust]
+format = '\[[$symbol($version)]($style)\]'
+[java]
+format = '\[[$symbol($version)]($style)\]'
+[dotnet]
+format = '\[[$symbol($version)(🎯 $tfm)]($style)\]'
+[php]
+format = '\[[$symbol($version)]($style)\]'
+[deno]
+format = '\[[$symbol($version)]($style)\]'
+[bun]
+format = '\[[$symbol($version)]($style)\]'
+[elixir]
+format = '\[[$symbol($version \(OTP $otp_version\))]($style)\]'
+TOML
+            ;;
+        *) return 1 ;;
+    esac
+    setup_shell_enable "$1"
 }
 
 # Keep this as the final, complete command. A truncated pipe cannot start setup.
