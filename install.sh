@@ -1464,7 +1464,9 @@ setup_profile() {
 }
 
 setup_identity() {
-    local field reply file="$scratch/identity"
+    local field reply file
+    # An aborted attempt may already have written one field. Never reuse it.
+    file=$(mktemp "$scratch/identity.XXXXXXXX") || return 1
     for field in name email; do
         if ! setup_input "Git $field for new commits" 'Enter to skip'; then continue; fi
         if [[ -n "$reply" ]]; then

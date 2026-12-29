@@ -634,3 +634,24 @@ pass 'scoped GitHub login and Python 3.14 with missing or existing gh and uv'
     done
 )
 pass 'Git settings remain independently selectable without Homebrew Git'
+
+(
+    HOME="$tmp/identity"; mkdir "$HOME"
+    attempt=1
+    setup_input() {
+        reply=''
+        if [[ $attempt == 1 ]]; then reply=discard
+        elif [[ $1 == 'Git email '* ]]; then reply=keep; fi
+    }
+    git() {
+        [[ $1 == config && $2 == --file ]] || fail 'unexpected git command'
+        if [[ $4 == user.email && $attempt == 1 ]]; then return 1; fi
+        printf '%s=%s\n' "$4" "$5" >> "$3"
+    }
+    expect_status 1 setup_identity
+    [[ ! -e "$HOME/.gitconfig" ]]
+    attempt=2
+    setup_identity
+    [[ $(cat "$HOME/.gitconfig") == user.email=keep ]] || fail 'reused a skipped field'
+)
+pass 'retrying Git identity discards answers from a failed attempt'
