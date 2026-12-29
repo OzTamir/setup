@@ -40,6 +40,7 @@ setup_usage() {
     cat <<'HELP'
 Mac setup  ·  Apple Silicon, macOS 15 or later
 
+  /bin/bash install.sh                    Customize and review
   /bin/bash install.sh --dry-run          Choose items and print the plan only
   /bin/bash install.sh --list             Tab-separated catalog with IDs
   /bin/bash install.sh --explain ID       Explain a command or setting
@@ -47,6 +48,7 @@ Mac setup  ·  Apple Silicon, macOS 15 or later
   /bin/bash install.sh --only ID --dry-run
 
 With redirected output, --dry-run prints the initial plan without prompting.
+The installer always asks before applying a selection. Run as yourself.
 HELP
 }
 
@@ -1844,6 +1846,21 @@ setup_apply_preference() {
     setup_preference_task apply "$1"
 }
 
+setup_run_item() {
+    local i=$1
+    case "${kind[i]}" in
+        formula|cask)
+            setup_brew_package "${id[i]}" "${kind[i]}" "${app[i]}" || return 1
+            case "${id[i]}" in uv|pipx) setup_local_bin ;; esac ;;
+        task)
+            case "${id[i]}" in
+                pref-*) setup_apply_preference "${id[i]}" ;;
+                *) setup_task "${id[i]}" ;;
+            esac ;;
+        *) return 1 ;;
+    esac
+}
+
 setup_input() {
     local status
     if reply=$("$gum_bin" input --no-show-help --header="$1" --placeholder="$2" \
@@ -1855,6 +1872,212 @@ setup_input() {
         if (( status == 1 )); then reply=''; return 1; fi
         setup_ui_error "$status"
     fi
+}
+
+setup_gate() {
+    local stage=$1 count=$2 key hint text i line y names='' noun=items
+    local -a wrapped
+    if (( count == 1 )); then noun=item; fi
+    for ((i=0; i<item_count; i++)); do
+        [[ ${plan[i]} == new ]] && (( phase[group[i]] == stage )) || continue
+        setup_option_label "${id[i]}" "${label[i]}"
+        names="${names:+$names, }$text"
+    done
+    if (( !started )); then
+        ui_start 2 Confirm
+        y=$first
+        ui_put "$y" 2 255 'Ready to install?' 233 0 1
+        ui_put "$((y+2))" 2 153 "First up · ${stages[stage]}"
+        ui_wrap "$((vw-6))" "$names"
+        y=$((y+3))
+        for line in "${wrapped[@]}"; do
+            if (( y >= last-4 )); then
+                ui_put "$y" 2 248 'See Review for the full list.'
+                break
+            fi
+            ui_put "$y" 2 252 "  $line" 235 "$((vw-2))"
+            y=$((y+1))
+        done
+        if (( y+1 < last-2 )); then
+            ui_put "$((y+1))" 2 248 'Each group asks for approval.'
+            if (( need_brew && y+2 < last-2 )); then ui_put "$((y+2))" 2 248 'Homebrew is added if missing.'; fi
+        fi
+        local input_indent=$((vx+1))
+        ui_footer 'Esc  Review' 'Install'
+        # Return the tty to Gum before collecting deliberate typed approval.
+        ui_restore
+        printf '%s\033[0m\033[?25h\033[%d;%dH' "$frame" "$((vy+last-2))" 1
+        if ! setup_input 'Type install to begin' 'Enter or Esc returns to review' || [[ "$reply" != install ]]; then
+            choice=back
+            return 0
+        fi
+        started=1
+        choice=install
+        return 0
+    fi
+    while :; do
+        ui_start 3 Installation
+        y=$first
+        ui_put "$y" 2 255 "${stages[stage]}" 233 0 1
+        hint="Install $count $noun on this Mac"
+        ui_put "$((y+1))" 2 115 "$hint"
+        ui_wrap "$((vw-6))" "$names"
+        y=$((y+3))
+        for line in "${wrapped[@]}"; do
+            if (( y >= last )); then ui_put "$y" 2 153 'I  See full list'; break; fi
+            ui_put "$y" 2 252 "  $line" 235 "$((vw-2))"
+            y=$((y+1))
+        done
+        hint='Esc Pause    I Details    S Skip group'
+        if (( vw < 58 )); then hint='Esc  I Info  S Skip'; fi
+        ui_footer "$hint" 'Install'
+        ui_show
+        case "$key" in
+            i|I|'?') setup_details "$stage" ;;
+            back)
+                setup_leave_screen
+                printf '\n  %sFinish later?%s  Completed steps stay in place.\n\n' "$bold" "$plain"
+                setup_options 2 'Return to setup|continue' 'Show remaining work and exit|stop'
+                if [[ "$choice" == stop ]]; then return 0; fi ;;
+            s|S) choice=skip; return 0 ;;
+            enter) choice=install; return 0 ;;
+        esac
+    done
+}
+
+setup_recover() {
+    local name=$1 exit_status=$2 message=$3
+    # Leave the command's own diagnostic visible. Never capture password or auth output.
+    printf '\n  %s%sCould not finish%s  %s  ·  exit %s\n  %s\n\n' "$warn" "$bold" "$plain" "$name" "$exit_status" "$message"
+    setup_dimensions
+    setup_options 3 'Retry this step|retry' 'Skip and continue|skip' 'Stop and show remaining work|stop'
+    if [[ "$choice" == back ]]; then choice=stop; fi
+}
+
+setup_progress() {
+    local stage=$1 n=$2 total=$3 name=$4
+    printf '\n  %s%s%s%s   %d / %d   %s\n' "$accent" "$bold" "${stages[stage]}" "$plain" "$n" "$total" "$name"
+}
+
+setup_finish() {
+    local i count=0 present_count=0 keep_count=0 retries='' note reason
+    setup_leave_screen
+    for ((i=0; i<item_count; i++)); do
+        case "${plan[i]}" in
+            complete) count=$((count+1)) ;;
+            present) present_count=$((present_count+1)) ;;
+            keep)
+                keep_count=$((keep_count+1))
+                setup_keep_reason "${id[i]}"
+                setup_remind "${label[i]}  ·  $reason" ;;
+            manual) setup_remind "${label[i]}" ;;
+            new|skipped|failed|blocked) retries="${retries:+$retries,}${id[i]}" ;;
+        esac
+    done
+    if [[ -f "$HOME/.config/mac-setup/init.zsh" ]]; then
+        local hook='[[ -r "$HOME/.config/mac-setup/init.zsh" ]] && source "$HOME/.config/mac-setup/init.zsh"'
+        if [[ ! -f "$HOME/.zshrc" || -L "$HOME/.zshrc" ]] || ! grep -Fqx -- "$hook" "$HOME/.zshrc"; then
+            setup_remind "Add to ~/.zshrc if needed  ·  $hook"
+        fi
+    fi
+    if [[ -n "$retries" ]]; then printf '\n  %sSetup paused%s\n' "$bold" "$plain"
+    else printf '\n  %s✓  Setup complete%s\n' "$bold" "$plain"; fi
+    printf '  %d completed   %d already present\n' "$count" "$present_count"
+    if (( keep_count )); then printf '  %d preserved\n' "$keep_count"; fi
+    for note in "${todo[@]}"; do printf '  [ ] %s\n' "$note"; done
+    if [[ -n "$retries" ]]; then
+        printf '\n  Remaining items  ·  rerun with --only %s\n' "$retries"
+        return 1
+    fi
+    if (( count )); then
+        printf '  Open a new terminal. Some macOS changes take effect at next sign-in.\n'
+    fi
+    return 0
+}
+
+setup_apply() {
+    local i stage n size dep block status deferred started=0 stopped=0 unavailable=' '
+    local -a todo
+    todo=()
+    for ((stage=0; stage<5; stage++)); do
+        size=0
+        for ((i=0; i<item_count; i++)); do
+            [[ ${plan[i]} == new ]] && (( phase[group[i]] == stage )) || continue
+            for dep in ${requires[i]}; do
+                if [[ "$unavailable" == *" $dep "* ]]; then
+                    plan[i]=blocked; unavailable="$unavailable${id[i]} "; break
+                fi
+            done
+            if [[ ${plan[i]} == new ]]; then size=$((size+1)); fi
+        done
+        (( size )) || continue
+        setup_needs "$stage"
+        setup_gate "$stage" "$size"
+        case "$choice" in
+            back) return 3 ;;
+            stop) break ;;
+            install|skip) ;;
+            *) return 2 ;;
+        esac
+        setup_leave_screen
+        if [[ "$choice" == install ]]; then
+            while :; do
+                if setup_requirements; then break; else status=$?; fi
+                setup_recover 'Prerequisites' "$status" 'Check the network, administrator access and Apple Software Update.'
+                [[ "$choice" == retry ]] || break
+                choice=install
+            done
+        fi
+        if [[ "$choice" == stop ]]; then break; fi
+        if [[ "$choice" == skip ]]; then
+            for ((i=0; i<item_count; i++)); do
+                [[ ${plan[i]} == new ]] && (( phase[group[i]] == stage )) || continue
+                plan[i]=skipped; unavailable="$unavailable${id[i]} "
+            done
+            continue
+        fi
+        n=0
+        for ((i=0; i<item_count; i++)); do
+            [[ ${plan[i]} == new ]] && (( phase[group[i]] == stage )) || continue
+            n=$((n+1)); block=''
+            for dep in ${requires[i]}; do
+                if [[ "$unavailable" == *" $dep "* ]]; then block=$dep; break; fi
+            done
+            if [[ -n "$block" ]]; then
+                printf '  Skipped %s because %s is unavailable.\n' "${id[i]}" "$block"
+                plan[i]=blocked; unavailable="$unavailable${id[i]} "
+                continue
+            fi
+            while :; do
+                setup_progress "$stage" "$n" "$size" "${label[i]}"
+                status=0; deferred=0
+                # Never trust a stale preview. Recheck before every attempt.
+                setup_check_item "$i" || status=$?
+                if (( status == 0 )); then
+                    setup_run_item "$i" || status=$?
+                elif (( status != 10 )); then status=11; fi
+                case "$status" in
+                    0)
+                        if (( deferred )); then plan[i]=deferred; printf '  Deferred\n'
+                        else
+                            plan[i]=complete
+                            printf '  %s✓%s Done\n' "$accent" "$plain"
+                        fi
+                        break ;;
+                    10) plan[i]=present; printf '  Already present\n'; break ;;
+                    11) plan[i]=keep; unavailable="$unavailable${id[i]} "; printf '  Existing configuration preserved\n'; break ;;
+                esac
+                setup_recover "${label[i]}" "$status" 'Check the message above. Other steps can continue independently.'
+                if [[ "$choice" == retry ]]; then continue; fi
+                plan[i]=failed; unavailable="$unavailable${id[i]} "
+                if [[ "$choice" != skip ]]; then stopped=1; fi
+                break
+            done
+            (( !stopped )) || break
+        done
+        (( !stopped )) || break
+    done
+    setup_finish
 }
 
 setup_preflight() {
@@ -1895,10 +2118,10 @@ setup_main() {
         esac
         shift
     done
-    if (( !dry )); then setup_usage; return 0; fi
     if [[ -n "$only" ]]; then setup_only "$only" || return 2; fi
     initial=("${picked[@]}")
     setup_resolve || return 1
+    if (( !dry )); then setup_preflight || return 1; fi
     # A piped script still has a controlling terminal. A redirected dry run
     # must stay noninteractive so a report can be saved or used in checks.
     if [[ ${TERM:-dumb} == dumb || ( $dry == 1 && ! -t 1 ) ]] || ! { exec 3<>/dev/tty; } 2>/dev/null; then
@@ -1920,6 +2143,13 @@ setup_main() {
     trap setup_leave_screen EXIT
     trap 'setup_ui_error 130' INT TSTP
     trap 'exit 143' TERM HUP
+    if (( !dry )); then
+        local temp_root=${TMPDIR:-/tmp}
+        [[ "$temp_root" == /* ]] || temp_root=/tmp
+        scratch=$(mktemp -d "$temp_root/mac-setup.XXXXXXXX") || return 1
+        trap 'setup_leave_screen; rm -rf -- "$scratch"' EXIT
+        setup_bootstrap_gum || return 1
+    fi
     cd "$HOME" || return 1
     while :; do
         status=0
@@ -1934,6 +2164,9 @@ setup_main() {
             setup_dry_summary
             return $?
         fi
+        setup_apply || status=$?
+        if (( status != 3 )); then return "$status"; fi
+        resume_review=1
     done
 }
 
@@ -2132,6 +2365,35 @@ setup_store() {
     if mas get "$number"; then return 0; fi
     setup_remind "Check App Store sign-in or install $bundle at https://apps.apple.com/app/id$number"
     return 1
+}
+
+setup_task() {
+    local reply
+    case "$1" in
+        omz|plugin-*|prompt) setup_shell_task "$1" ;;
+        nvm) setup_nvm ;;
+        python-latest) setup_python latest ;;
+        python-3*) setup_python "3.${1#python-3}" ;;
+        code-dir) mkdir -p "$HOME/Code" ;;
+        git-ignore) setup_git_ignore ;;
+        git-identity) setup_identity ;;
+        gh-login)
+            if gh auth status --hostname github.com >/dev/null 2>&1; then
+                printf '  Already signed in to GitHub.\n'
+                return 0
+            fi
+            setup_dimensions
+            setup_options 2 'Do this later|later' 'Sign in to GitHub in a browser|login'
+            if [[ "$choice" == login ]]; then
+                gh auth login --hostname github.com --web --git-protocol https
+            else
+                deferred=1
+                setup_remind 'Run gh auth login when ready.'
+            fi ;;
+        amphetamine) setup_store Amphetamine.app 937984704 ;;
+        xcode) setup_store Xcode.app 497799835 ;;
+        *) printf 'Unsupported task %s\n' "$1" >&2; return 1 ;;
+    esac
 }
 
 # Use one source line and per-feature markers so later selections keep their order.

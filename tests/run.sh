@@ -37,6 +37,7 @@ stages=(Dev Shell Apps Creative System)
 setup_dimensions() { rows=24; cols=80; }
 setup_options() { choice=get; }
 setup_input() { reply=''; }
+setup_gate() { choice=install; }
 expect_status() {
     local want=$1 got=0; shift
     "$@" || got=$?
@@ -49,6 +50,54 @@ for ((t=0; t<item_count; t++)); do picked[t]=1; done
 setup_resolve
 [[ $selected_count -eq $item_count ]]
 pass 'all dependencies are defined and ordered'
+
+(
+    group_count=0; item_count=0
+    setup_group dev First
+    setup_item test-a formula 0 'Dependency'
+    setup_item test-b task 1 'Selected' '' test-a
+    setup_item test-c task 1 'Independent'
+    picked=(0 1 1)
+    setup_check_item() { return 0; }
+    setup_resolve
+    setup_scan
+    [[ "${active[*]}" == '1 1 1' && "${picked[*]}" == '0 1 1' && $need_brew == 1 ]]
+    setup_requirements() { return 0; }
+    setup_options() { choice=skip; }
+    setup_run_item() { echo "$1" >> "$tmp/ran"; [[ $1 != 0 ]]; }
+    if setup_apply > "$tmp/result" 2>&1; then fail 'missing failure'; fi
+    [[ $(cat "$tmp/ran") == $'0\n2' ]]
+    grep -q -- '--only test-a,test-b' "$tmp/result"
+    setup_check_item() { if [[ $1 == 1 ]]; then return 10; fi; return 0; }
+    setup_resolve
+    setup_scan
+    [[ "${active[*]}" == '0 1 1' && $need_brew == 0 ]]
+)
+pass 'pruned dependencies, skip independent failures and retry IDs'
+
+(
+    # Exercise the recovery prompt and retry loop with one failed folder creation.
+    HOME="$tmp/recovery"; mkdir "$HOME"
+    setup_only code-dir
+    setup_resolve
+    setup_scan
+    attempts=0; prompts=0
+    mkdir() {
+        [[ $* == "-p $HOME/Code" ]] || fail 'unexpected recovery target'
+        attempts=$((attempts+1))
+        if (( attempts == 1 )); then return 73; fi
+        /bin/mkdir "$@"
+    }
+    setup_options() {
+        prompts=$((prompts+1))
+        [[ $prompts == 1 && $* == *'|retry'* ]] || fail 'unexpected recovery prompt'
+        choice=retry
+    }
+    setup_apply > "$tmp/recovery-result"
+    [[ $attempts == 2 && $prompts == 1 && -d "$HOME/Code" ]]
+    grep -q 'exit 73' "$tmp/recovery-result"
+)
+pass 'retry a failed step through the recovery prompt'
 
 todo=()
 printf 'keep me\n' > "$HOME/.zshrc"
@@ -113,6 +162,76 @@ FAKE
 pass 'existing formula, standalone app and missing cask'
 
 (
+    export HOME="$tmp/clean mac" XDG_CONFIG_HOME="$tmp/clean mac/.config"
+    mkdir -p "$HOME"
+    cd "$HOME"
+    scratch="$tmp/mock-install"; mkdir "$scratch"
+    backup=''
+    # Don't read any real Git files, preferences, Keychain or account state.
+    setup_requirements() { setup_profile 'eval "$(/opt/homebrew/bin/brew shellenv zsh)"'; }
+    setup_check_package() { return 0; }
+    setup_check_app() { return 0; }
+    setup_probe_preference() { return 0; }
+    setup_store() { return 0; }
+    setup_brew_package() { printf '%s\n' "$1" >> "$tmp/packages"; }
+    setup_options() { choice=later; }
+    gh() { return 1; }
+    git() { [[ "$*" == 'config --global --get '* ]] && return 1; return 91; }
+    defaults() { echo "$*" >> "$tmp/mock-prefs"; }
+    mas() { [[ $1 == get && ( $2 == 937984704 || $2 == 497799835 ) ]]; }
+    setup_checkout() {
+        mkdir -p "$3" || return 1
+        if [[ $1 == nvm-sh/nvm ]]; then
+            mkdir -p "$3/versions/node/v1/bin"; touch "$3/versions/node/v1/bin/node"; chmod +x "$3/versions/node/v1/bin/node"
+            cat > "$3/nvm.sh" <<'STUB'
+nvm() {
+    case "$*" in
+        'install --lts'|'alias default lts/*') return 0 ;;
+        *) return 1 ;;
+    esac
+}
+node() { [[ $1 == --version ]]; }
+STUB
+        else
+            touch "$3/$4"
+        fi
+    }
+    uv() {
+        if [[ $2 == list ]]; then
+            printf '%s\n' cpython-3.12.8-macos-arm64 cpython-3.17.0rc1-macos-arm64 \
+                cpython-3.15.1-macos-arm64 cpython-3.15.10-macos-arm64 \
+                cpython-3.15.9-macos-arm64 cpython-3.16.1+freethreaded-macos-arm64 pypy-3.18.0-macos-arm64
+        elif [[ $2 == install ]]; then echo "$*" >> "$tmp/python-installs"
+        else return 1
+        fi
+    }
+    group_count=0; item_count=0
+    setup_catalog
+    setup_resolve
+    setup_scan
+    setup_apply > "$tmp/first-run"
+    [[ -d "$HOME/Code" && -f "$HOME/.config/git/ignore" ]]
+    [[ -e "$HOME/.config/mac-setup/enabled/plugin-complete" ]]
+    [[ -e "$HOME/.config/mac-setup/enabled/nvm" ]]
+    [[ -f "$HOME/.config/starship.toml" && ! -e "$HOME/.local/bin/npx" ]]
+    /bin/zsh -n "$HOME/.config/mac-setup/init.zsh"
+    [[ $(grep -cx notion "$tmp/packages") == 1 ]]
+    [[ $(cat "$tmp/python-installs") == 'python install --no-config --default 3.15.10' ]]
+    expect_status 10 setup_task python-315
+    setup_task python-312
+    [[ $(cat "$tmp/python-installs") == $'python install --no-config --default 3.15.10\npython install --no-config 3.12.8' ]]
+    cp "$HOME/.zshrc" "$tmp/rc"
+    cp "$HOME/.zprofile" "$tmp/profile"
+    scratch="$tmp/mock-second"; mkdir "$scratch"
+    setup_resolve; setup_scan
+    setup_apply > "$tmp/second-run"
+    cmp "$HOME/.zshrc" "$tmp/rc"
+    cmp "$HOME/.zprofile" "$tmp/profile"
+    [[ $(grep -c 'local/bin' "$HOME/.zprofile") == 1 ]]
+)
+pass 'mocked default installation twice, shell wiring and stable Python resolution'
+
+(
     todo=()
     deferred=0
     setup_options() { choice=later; }
@@ -152,6 +271,36 @@ pass 'interrupted stream'
     [[ -z "$gum_bin" ]]
 )
 pass 'refused a corrupt Gum archive'
+
+(
+    setup_only git-identity,git-ignore,prompt,python-latest,gh-login
+    mkdir -p "$HOME/.config/gh"
+    printf 'prior Git settings\n' > "$HOME/.gitconfig"
+    printf 'prior prompt\n' > "$HOME/.config/starship.toml"
+    export UV_PYTHON_INSTALL_DIR="$tmp/elsewhere"
+    setup_resolve
+    setup_scan
+    [[ $preserved == 5 && $ready == 0 && $need_brew == 0 ]]
+    setup_requirements() { fail 'unexpected prerequisite install'; }
+    setup_run_item() { fail 'unexpected writes'; }
+    setup_apply > "$tmp/conflicts"
+    [[ $(cat "$HOME/.gitconfig") == 'prior Git settings' ]]
+    [[ $(cat "$HOME/.config/starship.toml") == 'prior prompt' ]]
+)
+pass 'existing Git, prompt, redirected Python and account files left alone'
+
+(
+    setup_only code-dir
+    setup_resolve
+    setup_scan
+    [[ $ready == 1 ]]
+    mkdir "$HOME/Code"
+    setup_requirements() { return 0; }
+    setup_run_item() { fail 'stale plan was applied'; }
+    setup_apply > "$tmp/race"
+    grep -q '1 already present' "$tmp/race"
+)
+pass 'rechecked for changes between review and install'
 
 (
     export HOME="$tmp/retry"
@@ -376,6 +525,69 @@ pass 'dry-run report retains prerequisites, skips, protected items, reminders an
     expect_status 1 setup_explain 0
 )
 pass 'explanations for every item, command parity, privacy and unknown IDs'
+
+(
+    # Compare the explanation against the actual cask dispatch, without Homebrew.
+    group_count=0; item_count=0
+    setup_catalog
+    brew_bin=mock_editor_brew
+    mock_editor_brew() {
+        if [[ $1 == list ]]; then return 1; fi
+        printf 'brew %s\n' "$*"
+    }
+    legacy_status=0
+    setup_check_app() {
+        if [[ $1 == Cursor.app ]]; then return "$legacy_status"; fi
+        [[ $1 == "$fixture_app" ]] || fail "unexpected bundle $1"
+        return "$app_status"
+    }
+    checked=0
+    for ((i=0; i<item_count; i++)); do
+        case "${id[i]}" in
+            grok-build-app) fixture_app='Grok Build.app'; grok_index=$i ;;
+            sublime-text) fixture_app='Sublime Text.app' ;;
+            visual-studio-code) fixture_app='Visual Studio Code.app' ;;
+            vlc) fixture_app=VLC.app ;;
+            *) continue ;;
+        esac
+        [[ ${kind[i]} == cask && ${picked[i]} == 1 && ${app[i]} == "$fixture_app" ]] ||
+            fail "unexpected cask defaults for ${id[i]}"
+        setup_explain "$i"
+        app_status=0
+        dispatched=$(setup_run_item "$i")
+        [[ -n $about && -n $note && $action == "brew install --cask ${id[i]}" && $action == "$dispatched" ]] ||
+            fail "incorrect install explanation for ${id[i]}"
+        app_status=10
+        expect_status 10 setup_check_item "$i"
+        expect_status 10 setup_brew_package "${id[i]}" cask "$fixture_app"
+        checked=$((checked+1))
+    done
+    [[ $checked == 4 ]] || fail 'missing editor or VLC cask'
+    setup_only cursor
+    setup_resolve
+    [[ $selected_count == 1 && ${picked[grok_index]} == 1 ]] || fail 'cursor selector alias'
+    fixture_app='Grok Build.app'; app_status=0; legacy_status=10
+    expect_status 10 setup_check_item "$grok_index"
+    expect_status 10 setup_brew_package grok-build-app cask "$fixture_app"
+
+    # The app may be missing while an existing or broken CLI link still needs protection.
+    legacy_status=0
+    brew_bin="$tmp/link-check/bin/brew"
+    mkdir -p "$tmp/link-check/bin"
+    for link in cursor grok-build subl code code-tunnel vlc; do
+        case "$link" in
+            cursor|grok-build) cask=grok-build-app; fixture_app='Grok Build.app' ;;
+            subl) cask=sublime-text; fixture_app='Sublime Text.app' ;;
+            code|code-tunnel) cask=visual-studio-code; fixture_app='Visual Studio Code.app' ;;
+            vlc) cask=vlc; fixture_app=VLC.app ;;
+        esac
+        expect_status 0 setup_check_package "$cask" cask "$fixture_app"
+        ln -s /missing-fixture "$tmp/link-check/bin/$link"
+        expect_status 11 setup_check_package "$cask" cask "$fixture_app"
+        unlink "$tmp/link-check/bin/$link"
+    done
+)
+pass 'default editors and VLC, Homebrew commands, standalone apps and legacy Cursor'
 
 (
     group_count=0; item_count=0
