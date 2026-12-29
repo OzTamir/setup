@@ -2514,10 +2514,12 @@ error_symbol = '[>](bold red)'
 vimcmd_symbol = '[>](bold green)'
 
 [git_branch]
+symbol = 'git '
 format = '\[[$symbol$branch]($style)\]'
 [python]
 format = '\[[${symbol}${pyenv_prefix}(${version})(\($virtualenv\))]($style)\]'
 [nodejs]
+symbol = 'node '
 format = '\[[$symbol($version)]($style)\]'
 [ruby]
 format = '\[[$symbol($version)]($style)\]'
