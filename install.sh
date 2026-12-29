@@ -40,8 +40,13 @@ setup_usage() {
     cat <<'HELP'
 Mac setup  ·  Apple Silicon, macOS 15 or later
 
+  /bin/bash install.sh --dry-run          Print the proposed changes
   /bin/bash install.sh --list             Tab-separated catalog with IDs
   /bin/bash install.sh --explain ID       Explain a command or setting
+  /bin/bash install.sh --only ID,ID       Review only these groups or items
+  /bin/bash install.sh --only ID --dry-run
+
+With redirected output, --dry-run prints the initial plan without prompting.
 HELP
 }
 
@@ -51,6 +56,312 @@ setup_alias() {
         vscode) token=visual-studio-code ;;
         *) token=$1 ;;
     esac
+}
+
+setup_only() {
+    local i token found
+    local -a tokens
+    case "$1" in ''|,*|*,|*,,*|*[!a-z0-9,+._-]*) return 1 ;; esac
+    IFS=, read -r -a tokens <<< "$1"
+    for ((i=0; i<item_count; i++)); do picked[i]=0; done
+    for token in "${tokens[@]}"; do
+        setup_alias "$token"
+        found=0
+        for ((i=0; i<item_count; i++)); do
+            if [[ ${id[i]} == "$token" || ${group_id[group[i]]} == "$token" ]]; then
+                picked[i]=1
+                found=1
+            fi
+        done
+        if (( !found )); then printf 'Unknown ID: %s\n' "$token" >&2; return 1; fi
+    done
+}
+
+# Dependencies must precede their consumers. One reverse pass adds transitives.
+setup_resolve() {
+    local i j dep
+    active=("${picked[@]}")
+    need_brew=0
+    need_clt=0
+    selected_count=0
+    for ((i=item_count-1; i>=0; i--)); do
+        (( active[i] )) || continue
+        selected_count=$((selected_count + 1))
+        case "${kind[i]}" in
+            formula|cask) need_brew=1; need_clt=1 ;;
+        esac
+        case "${id[i]}" in
+            omz|nvm|git-*|gh-login) need_clt=1 ;;
+        esac
+        for dep in ${requires[i]}; do
+            for ((j=0; j<i; j++)); do
+                if [[ ${id[j]} == "$dep" ]]; then active[j]=1; break; fi
+            done
+            if (( j == i )); then printf 'Invalid prerequisite: %s\n' "$dep" >&2; return 1; fi
+        done
+    done
+}
+
+# Read-only probes. 0 = missing, 10 = present, 11 = conflicting or incomplete.
+# Never launch a discovered binary. In particular /usr/bin/git can be a CLT stub.
+setup_check_app() {
+    local bundle=$1 path binary
+    for path in "/Applications/$bundle" "$HOME/Applications/$bundle"; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        [[ -f "$path/Contents/Info.plist" ]] || return 11
+        for binary in "$path/Contents/MacOS/"*; do
+            if [[ -f "$binary" && -x "$binary" ]]; then return 10; fi
+        done
+        return 11
+    done
+    return 0
+}
+
+setup_check_package() {
+    local token=$1 type=$2 bundle=${3:-} command_name=$1
+    local prefix=${brew_bin%/bin/brew} path rack receipt
+    local -a bins links
+    if [[ -n "$bundle" ]]; then
+        setup_check_app "$bundle" || return $?
+        # These casks also link a CLI. An unrelated CLI is not the app.
+        links=()
+        case "$token" in
+            grok-build-app)
+                setup_check_app Cursor.app || return $?
+                path="$prefix/Caskroom/cursor"
+                if [[ -e "$path" || -L "$path" ]]; then return 11; fi
+                links=(cursor grok-build) ;;
+            sublime-text) links=(subl) ;;
+            visual-studio-code) links=(code code-tunnel) ;;
+            vlc) links=(vlc) ;;
+            rex-app) links=(rex) ;;
+            openlogi) links=(openlogi) ;;
+        esac
+        for command_name in "${links[@]}"; do
+            path="$prefix/bin/$command_name"
+            if [[ -e "$path" || -L "$path" ]]; then return 11; fi
+        done
+    else
+        case "$token" in
+            ripgrep) command_name=rg ;;
+            imagemagick) command_name=magick ;;
+        esac
+        bins=("$HOME/.local/bin" "$prefix/bin" /usr/local/bin "$HOME/.cargo/bin" "$HOME/bin")
+        case "$token" in
+            jq) bins+=(/usr/bin) ;; # Real system jq on recent macOS.
+            pnpm) bins+=("$HOME/Library/pnpm" "$HOME/.local/share/pnpm") ;;
+        esac
+        if [[ "$token" == pnpm || "$token" == codex ]]; then
+            if [[ ${NVM_BIN:-} == "$HOME"/.nvm/versions/node/*/bin ]]; then bins+=("$NVM_BIN"); fi
+        fi
+        for path in "${bins[@]}"; do
+            path="$path/$command_name"
+            if [[ "$token" == git && "$path" -ef /usr/bin/git ]]; then return 11; fi
+            if [[ -f "$path" && -x "$path" ]]; then return 10; fi
+            if [[ -e "$path" || -L "$path" ]]; then return 11; fi
+        done
+    fi
+    case "$type" in
+        formula)
+            rack="$prefix/Cellar/$token"
+            for receipt in "$rack"/*/INSTALL_RECEIPT.json; do
+                if [[ -f "$receipt" ]]; then return 10; fi
+            done ;;
+        cask)
+            rack="$prefix/Caskroom/$token"
+            if [[ -f "$rack/.metadata/INSTALL_RECEIPT.json" ]]; then return 10; fi ;;
+        *) return 11 ;;
+    esac
+    if [[ -e "$rack" || -L "$rack" ]]; then return 11; fi
+    return 0
+}
+
+# Reject symlinked or non-directory ancestors before creating files in the home tree.
+setup_safe_parent() {
+    local dir=${1%/*}
+    while [[ "$dir" != "$HOME" ]]; do
+        [[ "$dir" == "$HOME"/* && ! -L "$dir" && ( ! -e "$dir" || -d "$dir" ) ]] || return 1
+        dir=${dir%/*}
+    done
+}
+
+setup_check_item() {
+    local i=$1 key=${id[$1]} file='' p
+    case "${kind[i]}" in
+        formula|cask) setup_check_package "$key" "${kind[i]}" "${app[i]}"; return $? ;;
+        manual) return 12 ;;
+    esac
+    case "$key" in
+        pref-*) setup_check_preference "$key"; return $? ;;
+        xcode|amphetamine) setup_check_app "${app[i]}"; return $? ;;
+        code-dir)
+            if [[ -d "$HOME/Code" ]]; then return 10; fi
+            file="$HOME/Code" ;;
+        nvm)
+            if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+                for p in "$HOME"/.nvm/versions/node/*/bin/node; do
+                    [[ -x "$p" ]] && return 10
+                done
+            fi
+            file="$HOME/.nvm" ;;
+        omz|plugin-*|prompt)
+            file="$HOME/.config/mac-setup/enabled/$key"
+            if [[ -f "$file" && -s "$HOME/.config/mac-setup/init.zsh" ]]; then
+                case "$key" in
+                    omz) p="$HOME/.oh-my-zsh/oh-my-zsh.sh" ;;
+                    prompt) p="$HOME/.config/starship.toml" ;;
+                    plugin-complete) p="$HOME/.oh-my-zsh/custom/plugins/zsh-completions/src" ;;
+                    plugin-suggest) p="$HOME/.oh-my-zsh/custom/plugins/zsh-autosuggestions/zsh-autosuggestions.plugin.zsh" ;;
+                    plugin-highlight) p="$HOME/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" ;;
+                    *) p="$HOME/.oh-my-zsh/plugins/${key#plugin-}" ;;
+                esac
+                [[ -e "$p" ]] && return 10
+                return 11
+            fi
+            if [[ "$key" == omz ]]; then
+                if [[ -f "$HOME/.oh-my-zsh/oh-my-zsh.sh" ]]; then return 10; fi
+                file="$HOME/.oh-my-zsh"
+            elif [[ "$key" == prompt ]]; then
+                file="$HOME/.config/starship.toml"
+            elif [[ -e "$HOME/.oh-my-zsh" && ! -f "$HOME/.config/mac-setup/enabled/omz" ]]; then
+                return 11
+            fi ;;
+        git-ignore|git-identity)
+            # Never let Git rewrite a pre-existing config, including included files.
+            if [[ -n "${GIT_CONFIG_GLOBAL+x}" || -n "${XDG_CONFIG_HOME:-}" && "$XDG_CONFIG_HOME" != "$HOME/.config" ]]; then return 11; fi
+            if [[ "$key" == git-ignore ]]; then
+                file="$HOME/.config/git/ignore"
+                [[ ! -e "$file" && ! -L "$file" ]] || return 11
+            else
+                file="$HOME/.gitconfig"
+            fi
+            for p in "$HOME/.gitconfig" "$HOME/.config/git/config"; do
+                if [[ -e "$p" || -L "$p" ]]; then return 11; fi
+            done ;;
+        python-*)
+            [[ -z "${UV_PYTHON_INSTALL_DIR:-}${UV_PYTHON_BIN_DIR:-}${XDG_DATA_HOME:-}${XDG_BIN_HOME:-}" ]] || return 11
+            setup_safe_parent "$HOME/.local/bin/python" || return 11
+            if [[ "$key" != python-latest ]]; then
+                for p in "$HOME"/.local/share/uv/python/cpython-3."${key#python-3}".*-macos-*/bin/python3; do
+                    if [[ -x "$p" ]]; then return 10; fi
+                done
+            fi
+            file="$HOME/.local/share/uv/python/.check" ;;
+        gh-login)
+            [[ -z "${GH_CONFIG_DIR:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]] || return 11
+            file="${XDG_CONFIG_HOME:-$HOME/.config}/gh" ;;
+        *) return 11 ;;
+    esac
+    setup_safe_parent "$file" || return 11
+    if [[ -L "$file" || -e "$file" ]]; then return 11; fi
+    return 0
+}
+
+setup_scan() {
+    local i j status dep protected=' '
+    local -a needed
+    ready=0; present=0; preserved=0; manual=0
+    for ((i=0; i<item_count; i++)); do
+        plan[i]=off
+        (( active[i] )) || continue
+        status=0
+        setup_check_item "$i" || status=$?
+        if (( status == 0 )); then
+            for dep in ${requires[i]}; do
+                if [[ "$protected" == *" $dep "* ]]; then status=11; fi
+            done
+        fi
+        case "$status" in
+            0) plan[i]=new ;;
+            10) plan[i]=present ;;
+            12) plan[i]=manual ;;
+            *) plan[i]=keep; protected="$protected${id[i]} " ;;
+        esac
+    done
+    # An installed or protected consumer needs no new prerequisites.
+    needed=("${picked[@]}")
+    selected_count=0
+    for ((i=item_count-1; i>=0; i--)); do
+        if (( !needed[i] )); then plan[i]=off; continue; fi
+        selected_count=$((selected_count+1))
+        case "${plan[i]}" in
+            new)
+                ready=$((ready+1))
+                for dep in ${requires[i]}; do
+                    for ((j=0; j<i; j++)); do
+                        if [[ ${id[j]} == "$dep" ]]; then needed[j]=1; break; fi
+                    done
+                done ;;
+            present) present=$((present+1)) ;;
+            keep) preserved=$((preserved+1)) ;;
+            manual) manual=$((manual+1)) ;;
+        esac
+    done
+    active=("${needed[@]}")
+    setup_needs -1
+}
+
+setup_needs() {
+    local i
+    need_brew=0; need_clt=0
+    for ((i=0; i<item_count; i++)); do
+        [[ ${plan[i]} == new ]] || continue
+        (( $1 < 0 || phase[group[i]] == $1 )) || continue
+        case "${kind[i]}" in formula|cask) need_brew=1; need_clt=1 ;; esac
+        case "${id[i]}" in omz|plugin-suggest|plugin-complete|plugin-highlight|nvm|git-*) need_clt=1 ;; esac
+    done
+}
+
+setup_keep_reason() {
+    case "$1" in
+        pref-*) reason='preference already set or unreadable' ;;
+        git-*) reason='existing Git configuration' ;;
+        gh-login) reason='existing GitHub CLI configuration or environment' ;;
+        prompt) reason='existing prompt or shell configuration' ;;
+        plugin-*|omz) reason='existing or incomplete shell installation' ;;
+        python-*) reason='custom Python paths or protected files' ;;
+        *) reason='conflicting path or protected dependency' ;;
+    esac
+}
+
+setup_preview() {
+    local i prev=-1 suffix info reason line about action note stage=${1:--1}
+    printf '\n  Mac setup   /   %s selected   ·   %s ready   ·   %s present   ·   %s preserved\n' \
+        "$selected_count" "$ready" "$present" "$preserved"
+    if (( need_clt )); then printf '  Check Apple Command Line Tools and install if missing.\n'; fi
+    if (( need_brew )); then printf '  Check Homebrew and prepare the shell environment.\n'; fi
+    for ((i=0; i<item_count; i++)); do
+        (( active[i] && (stage < 0 || phase[group[i]] == stage) )) || continue
+        if (( prev != group[i] )); then
+            prev=${group[i]}
+            printf '\n  %s\n' "${title[prev]}"
+        fi
+        case "${plan[i]}" in
+            new) info='Set up' ;;
+            present) info='Present' ;;
+            keep) info='Preserve' ;;
+            manual) info='Manual' ;;
+            *) info=${plan[i]} ;;
+        esac
+        suffix=''
+        if (( !picked[i] )); then suffix='  + dependency'; fi
+        if [[ ${plan[i]} == keep ]]; then
+            setup_keep_reason "${id[i]}"
+            suffix="  ($reason)"
+        fi
+        printf '    %-10s  %s%s\n' "$info" "${label[i]}" "$suffix"
+        if [[ ${2:-} == explain && ${plan[i]} == new ]]; then
+            setup_explain "$i" || return 1
+            printf '      %s\n' "$about"
+            while IFS= read -r line; do printf '      %s%s%s\n' "$accent" "$line" "$plain"; done <<< "$action"
+            printf '      %s\n\n' "$note"
+        fi
+    done
+    printf '\n  Present items are skipped. Conflicting or uncertain settings stay intact.\n'
+    if (( !dry )) && [[ -e "$HOME/.zprofile" || -e "$HOME/.zshrc" ]]; then
+        printf '  Existing shell files stay intact. Any missing hooks are listed at the end.\n'
+    fi
+    printf '\n'
 }
 
 setup_explain_id() {
@@ -90,6 +401,52 @@ setup_preferences_catalog() {
     setup_item input-source manual 0 'Review Spotlight shortcuts before assigning Cmd+Space to the previous input source'
     setup_item home-end manual 0 'Review Home and End key bindings for Windows-style navigation'
     setup_item volumes manual 0 'Review whether to unhide /Volumes system-wide or use Finder > Go > Go to Folder'
+}
+
+# 0 absent, 10 present and identical, 11 conflict or uncertain. Never export a domain.
+setup_probe_preference() {
+    local domain=$1 key=$2 type=$3 want=$4 actual info disk=0 canonical=$1
+    local dir="$HOME/Library/Preferences" file="$HOME/Library/Preferences/$1.plist"
+    local LC_ALL=C
+    if [[ $domain == NSGlobalDomain ]]; then
+        canonical=kCFPreferencesAnyApplication
+        file="$dir/.GlobalPreferences.plist"
+    fi
+    [[ ! -L $dir && ! -L $file && ( ! -e $dir || ( -d $dir && -x $dir ) ) ]] || return 11
+    if [[ -e $file ]]; then
+        [[ -f $file && -r $file ]] || return 11
+        # plutil treats periods as key-path separators. defaults uses the literal key.
+        if actual=$(/usr/bin/plutil -extract "${key//./\\.}" raw -expect "$type" "$file" 2>&1); then
+            [[ $actual == "$want" ]] || return 11
+            disk=1
+        else
+            case "$actual" in
+                *'No value at that key path or invalid key path: '*) ;;
+                *) return 11 ;;
+            esac
+        fi
+    fi
+    if info=$(defaults read-type "$domain" "$key" 2>&1); then
+        case "$type:$info" in
+            'bool:Type is boolean') if [[ $want == true ]]; then want=1; else want=0; fi ;;
+            'string:Type is string') ;;
+            *) return 11 ;;
+        esac
+        actual=$(defaults read "$domain" "$key" 2>/dev/null) || return 11
+        [[ $actual == "$want" ]] || return 11
+        return 10
+    fi
+    # An unexpected diagnostic must never be mistaken for a missing key.
+    (( !disk )) || return 11
+    case "$info" in
+        "Error: Could not find key '$key' in domain '$canonical'."|\
+        "Error: Could not find key '$key' in domain '$domain'."|\
+        *"The domain/default pair of ($domain, $key) does not exist"|\
+        *"The domain/default pair of ($canonical, $key) does not exist") return 0 ;;
+        "Error: Domain '$domain' not found."|"Error: Domain '$canonical' not found.")
+            [[ ! -e $file ]] || return 11 ;;
+        *) return 11 ;;
+    esac
 }
 
 # Keep the displayed commands and applied arguments in sync.
@@ -321,6 +678,39 @@ Place it in ~/.oh-my-zsh/custom/plugins/$plugin."$'\n'
     esac
     return 0
 }
+setup_preference_task() {
+    local action=$1 task=$2 status pending=0 folder="$HOME/Screenshots"
+    local -a pref_args
+    if [[ $task == pref-screenshots ]]; then
+        [[ ! -L $folder && ( ! -e $folder || ( -d $folder && -w $folder && -x $folder ) ) ]] || return 11
+    fi
+    setup_preference_values "$task" "$folder" || return 11
+    set -- "${pref_args[@]}"
+    while (( $# )); do
+        status=0
+        setup_probe_preference "$1" "$2" "$3" "$4" || status=$?
+        case "$status" in 0) pending=1 ;; 10) ;; *) return 11 ;; esac
+        if [[ $task == pref-screenshots && ! -d $folder ]]; then
+            pending=1
+            if [[ $action == apply ]]; then mkdir "$folder" || return 1; fi
+        fi
+        if [[ $action == apply && $status == 0 ]]; then
+            defaults write "$1" "$2" "-$3" "$4" || return 1
+        fi
+        shift 4
+    done
+    (( pending )) || return 10
+}
+
+setup_check_preference() {
+    setup_preference_task check "$1"
+}
+
+setup_apply_preference() {
+    # Recheck the complete group before writing even one missing key.
+    setup_check_preference "$1" || return $?
+    setup_preference_task apply "$1"
+}
 
 setup_main() {
     local dry=0 resume_review=0 only='' status reply choice bold='' plain='' accent='' muted='' warn=''
@@ -336,14 +726,27 @@ setup_main() {
         case "$1" in
             --help|-h) setup_usage; return 0 ;;
             --list) setup_list; return 0 ;;
+            --dry-run) dry=1 ;;
             --explain)
                 if [[ $# -ne 2 ]]; then setup_usage >&2; return 2; fi
                 setup_explain_id "$2"; return $? ;;
+            --only)
+                if [[ -n "$only" || -z "${2:-}" ]]; then setup_usage >&2; return 2; fi
+                only=$2; shift ;;
             *) setup_usage >&2; return 2 ;;
         esac
         shift
     done
     if (( !dry )); then setup_usage; return 0; fi
+    if [[ -n "$only" ]]; then setup_only "$only" || return 2; fi
+    initial=("${picked[@]}")
+    setup_resolve || return 1
+    if (( dry )); then
+        setup_scan
+        setup_preview
+        printf '  Dry run. No downloads or changes.\n'
+        return 0
+    fi
 }
 
 setup_catalog() {
