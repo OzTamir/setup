@@ -20,7 +20,7 @@ Work in the setup checkout on the reference Mac. The installer targets a fresh M
 
 ## Update and verify
 
-- Confirm each package against the current public Homebrew or vendor listing, including the app artifact, publisher, architecture and license requirements. Similar names can refer to unrelated products. Keep large downloads and sign-in steps explicit.
+- Confirm each package against the current public Homebrew or vendor listing, including the app artifact, publisher, architecture and license requirements. Check the minimum macOS version in [Apple’s Xcode listing](https://apps.apple.com/us/app/xcode/id497799835) against `xcode_min_os` and its tests. Keep large downloads and sign-in steps explicit.
 - Keep group and item IDs stable for `--only`. In `setup_catalog`, define dependencies before consumers. Assign execution stages in `setup_group` and map every item to one of the seven checklist pages in `setup_page_for`. Page order and installation order are independent. Remember that a group selector includes optional items.
 - Maintain the Git, GitHub CLI, Python, Oh My Zsh and Starship groups in `ui_page_rows`. Use existing dependencies where applicable. Git settings are grouped for display and work independently with `--only`. Preserve implicit dependencies so that a protected prompt can skip installing Starship.
 - Keep checklist rows consecutive even on tall screens. Check **Tab** to collapse or expand, **Space** to toggle a group or child, restored choices after Back and Review, and `--only` with a child on its own. For renamed packages, verify selectors, old and new app names, command links and the inventory helper together.

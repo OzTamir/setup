@@ -154,7 +154,7 @@ setup_bootstrap_gum() {
     gum_bin="$tmp/gum"
 }
 
-# Read-only probes. 0 = missing, 10 = present, 11 = conflicting or incomplete.
+# Read-only probes. 0 = missing, 10 = present, 11 = conflicting or incomplete, 12 = manual.
 # Never launch a discovered binary. In particular /usr/bin/git can be a CLT stub.
 setup_check_app() {
     local bundle=$1 path binary
@@ -244,6 +244,14 @@ setup_safe_parent() {
     done
 }
 
+setup_xcode_supported() {
+    local major minor patch version
+    version=$(sw_vers -productVersion) || return 1
+    IFS=. read -r major minor patch <<< "$version"
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
+    (( major > ${xcode_min_os%.*} || (major == ${xcode_min_os%.*} && minor >= ${xcode_min_os#*.}) ))
+}
+
 setup_check_item() {
     local i=$1 key=${id[$1]} file='' p
     case "${kind[i]}" in
@@ -252,7 +260,11 @@ setup_check_item() {
     esac
     case "$key" in
         pref-*) setup_check_preference "$key"; return $? ;;
-        xcode|amphetamine) setup_check_app "${app[i]}"; return $? ;;
+        xcode)
+            setup_check_app "${app[i]}" || return $?
+            setup_xcode_supported || return 12
+            return 0 ;;
+        amphetamine) setup_check_app "${app[i]}"; return $? ;;
         code-dir)
             if [[ -d "$HOME/Code" ]]; then return 10; fi
             file="$HOME/Code" ;;
@@ -407,6 +419,8 @@ setup_preview() {
         if [[ ${plan[i]} == keep ]]; then
             setup_keep_reason "${id[i]}"
             suffix="  ($reason)"
+        elif [[ ${plan[i]} == manual && ${id[i]} == xcode ]]; then
+            suffix="  (App Store requires macOS $xcode_min_os or later)"
         fi
         printf '    %-10s  %s%s\n' "$info" "${label[i]}" "$suffix"
         if [[ ${2:-} == explain && ${plan[i]} == new ]]; then
@@ -851,6 +865,11 @@ ui_explanation() {
         manual) label_type='Manual step' ;;
         *) case "${id[i]}" in pref-*) label_type='System settings' ;; xcode|amphetamine) label_type='App Store command' ;; esac ;;
     esac
+    if [[ ${id[i]} == xcode && ${inspection[i]} == 12 ]]; then
+        label_type='Manual step'
+        action='Choose a compatible version from Apple Developer.'
+        note="Reminder only. App Store Xcode needs macOS $xcode_min_os or later."
+    fi
     if (( expanded )); then
         setup_leave_screen
         if { printf '\n  %s%s%s\n\n%s\n\n%s%s%s\n%s\n\n%s\n' "$bold" "$text" "$plain" "$about" "$accent" "$label_type" "$plain" "$action" "$note"
@@ -1165,6 +1184,7 @@ setup_review_data() {
             *) continue ;;
         esac
         setup_option_label "${id[i]}" "${label[i]}"
+        if [[ ${plan[i]} == manual && ${id[i]} == xcode ]]; then text+=" (needs macOS $xcode_min_os+)"; fi
         entries[r]="${entries[r]:+${entries[r]}, }$text"
     done
     if (( need_clt || need_brew )); then
@@ -1776,7 +1796,7 @@ Enable Starship through ~/.config/mac-setup/init.zsh.'
             note='Sign in to the App Store or defer this download.' ;;
         xcode) about='Build and debug Apple apps with the full Xcode IDE.'
             action='mas get 497799835'
-            note='Large App Store download. Sign in or choose to get it later.' ;;
+            note="Large App Store download for macOS $xcode_min_os or later. Sign in or get it later." ;;
         pref-dark) about='Give macOS and supported apps a dark appearance.' ;;
         pref-scroll) about='Reverse the default scrolling direction for this user.' ;;
         pref-recents) about='Hide the recent apps section while keeping your Dock pins.' ;;
@@ -1980,7 +2000,12 @@ setup_finish() {
                 keep_count=$((keep_count+1))
                 setup_keep_reason "${id[i]}"
                 setup_remind "${label[i]}  ·  $reason" ;;
-            manual) setup_remind "${label[i]}" ;;
+            manual)
+                if [[ ${id[i]} == xcode ]]; then
+                    setup_remind "Update to macOS $xcode_min_os or later for Xcode, or choose a compatible release at https://developer.apple.com/download/all/"
+                else
+                    setup_remind "${label[i]}"
+                fi ;;
             new|skipped|failed|blocked) retries="${retries:+$retries,}${id[i]}" ;;
         esac
     done
@@ -2109,7 +2134,7 @@ setup_main() {
     local item_count=0 group_count=0 need_clt need_brew selected_count ready present preserved manual
     local -a group_id title group id kind picked initial active label app requires phase stages plan remembered
     remembered=()
-    local brew_bin=/opt/homebrew/bin/brew gum_bin='' rows cols width
+    local brew_bin=/opt/homebrew/bin/brew gum_bin='' rows cols width xcode_min_os
     stages=('Developer tools' 'Shell and Git' 'Applications' 'Media and App Store' 'Mac and accounts')
     export PATH=/usr/bin:/bin:/usr/sbin:/sbin
     unset CDPATH
@@ -2182,6 +2207,8 @@ setup_main() {
 }
 
 setup_catalog() {
+    # Minimum macOS for the full App Store release, independent of Command Line Tools.
+    xcode_min_os=26.6
     setup_group dev 'Development'
     setup_item git formula 1 'Git'
     setup_item gh formula 1 'GitHub CLI'

@@ -691,3 +691,27 @@ pass 'protect partial Homebrew installations and verify brew before creating she
     grep -q -- '--only git-identity' "$tmp/stop"
 )
 pass 'stopping during prerequisites goes directly to the remaining work'
+
+(
+    setup_only xcode
+    setup_check_package() { [[ $1 == mas ]] || fail 'unexpected dependency'; }
+    setup_check_app() { return "$app_status"; }
+    sw_vers() { printf '%s\n' "$os"; }
+    app_status=0
+    for os in 15.7 26.5.1 unknown; do
+        setup_resolve; setup_scan
+        [[ $manual == 1 && $ready == 0 && $need_brew == 0 && $need_clt == 0 ]]
+        dry=1; setup_preview > "$tmp/xcode-plan"
+        grep -q 'requires macOS 26.6' "$tmp/xcode-plan"
+        setup_apply > "$tmp/xcode-reminder"
+        grep -q 'developer.apple.com/download' "$tmp/xcode-reminder"
+    done
+    for os in 26.6 26.6.1 26.10 27.0; do
+        setup_resolve; setup_scan
+        [[ $manual == 0 && $ready == 2 && $need_brew == 1 ]]
+    done
+    app_status=10; os=15.7
+    setup_resolve; setup_scan
+    [[ $manual == 0 && $present == 1 && $need_brew == 0 ]]
+)
+pass 'offer compatible Xcode releases without pulling in mas on older macOS'
