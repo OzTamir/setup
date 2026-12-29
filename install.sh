@@ -1386,24 +1386,25 @@ setup_tools_ready() {
 }
 
 setup_requirements() {
+    local prefix=${brew_bin%/bin/brew}
     if (( need_brew )); then
-        if [[ ! -x "$brew_bin" ]]; then
-            if [[ -e "$brew_bin" || -L "$brew_bin" || -L /opt/homebrew ]]; then
-                printf 'An existing Homebrew path needs manual review.\n' >&2
-                return 1
-            fi
-            printf '\nInstalling Homebrew. Follow the prompts from Homebrew and Apple.\n'
-            setup_fetch_brew && [[ -x "$brew_bin" ]] || return 1
+        # The upstream installer can change ownership and reset an existing checkout.
+        if [[ -L "$prefix" || ( -e "$prefix" && ( ! -f "$brew_bin" || ! -x "$brew_bin" ) ) ]]; then
+            printf 'Check the existing Homebrew installation at %s before continuing.\n' "$prefix" >&2
+            return 1
         fi
-        export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
-        setup_profile 'eval "$(/opt/homebrew/bin/brew shellenv zsh)"' || return 1
+        if [[ ! -e "$prefix" ]]; then
+            printf '\nInstalling Homebrew. Follow the prompts from Homebrew and Apple.\n'
+            setup_fetch_brew && [[ -f "$brew_bin" && -x "$brew_bin" ]] || return 1
+        fi
         "$brew_bin" --version || return 1
+        setup_profile 'eval "$(/opt/homebrew/bin/brew shellenv zsh)"' || return 1
     fi
     if (( need_clt )) && ! setup_tools_ready; then
         /usr/bin/xcode-select --install || printf 'Check System Settings > General > Software Update.\n'
         setup_dimensions
         setup_options 2 'Recheck Apple Command Line Tools|check' 'Stop|stop'
-        [[ "$choice" == check ]] || return 1
+        if [[ "$choice" != check ]]; then choice=stop; return 1; fi
         if ! setup_tools_ready; then
             printf 'Developer tools are unavailable. Finish installing them and rerun setup.\n' >&2
             return 1
@@ -2025,6 +2026,7 @@ setup_apply() {
         if [[ "$choice" == install ]]; then
             while :; do
                 if setup_requirements; then break; else status=$?; fi
+                [[ "$choice" != stop ]] || break
                 setup_recover 'Prerequisites' "$status" 'Check the network, administrator access and Apple Software Update.'
                 [[ "$choice" == retry ]] || break
                 choice=install

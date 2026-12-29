@@ -655,3 +655,36 @@ pass 'Git settings remain independently selectable without Homebrew Git'
     [[ $(cat "$HOME/.gitconfig") == user.email=keep ]] || fail 'reused a skipped field'
 )
 pass 'retrying Git identity discards answers from a failed attempt'
+
+(
+    HOME="$tmp/brew-home"; mkdir "$HOME"
+    need_brew=1; need_clt=0
+    brew_bin="$tmp/partial/bin/brew"
+    setup_fetch_brew() { fail 'attempted to replace a Homebrew installation'; }
+    mkdir -p "$tmp/partial/bin"
+    expect_status 1 setup_requirements 2>/dev/null
+    printf '#!/bin/sh\nexit 1\n' > "$brew_bin"; chmod +x "$brew_bin"
+    expect_status 1 setup_requirements
+    [[ ! -e "$HOME/.zprofile" ]] || fail 'added shell hooks for a broken brew'
+    printf '#!/bin/sh\nexit 0\n' > "$brew_bin"
+    ln -s "$tmp/partial" "$tmp/alias"
+    brew_bin="$tmp/alias/bin/brew"
+    expect_status 1 setup_requirements 2>/dev/null
+    brew_bin="$tmp/fresh/bin/brew"
+    setup_fetch_brew() { mkdir -p "$tmp/fresh/bin"; cp "$tmp/partial/bin/brew" "$brew_bin"; }
+    setup_requirements
+    grep -q 'brew shellenv' "$HOME/.zprofile"
+)
+pass 'protect partial Homebrew installations and verify brew before creating shell hooks'
+
+(
+    setup_only git-identity
+    setup_check_item() { return 0; }
+    setup_resolve; setup_scan
+    setup_requirements() { choice=stop; return 1; }
+    setup_recover() { fail 'stop prompted for a retry'; }
+    setup_run_item() { fail 'ran an item after stop'; }
+    expect_status 1 setup_apply > "$tmp/stop"
+    grep -q -- '--only git-identity' "$tmp/stop"
+)
+pass 'stopping during prerequisites goes directly to the remaining work'
