@@ -1,0 +1,540 @@
+#!/usr/bin/expect -f
+# Exercise Gum in a private home. Only the folder tests can write to that home.
+set timeout 20
+cd [file join [file dirname [info script]] ..]
+set env(TERM) xterm-256color
+set env(NO_COLOR) 1
+set env(PATH) /usr/bin:/bin:/usr/sbin:/sbin
+set tmp [exec mktemp -d [file join [file normalize [exec getconf DARWIN_USER_TEMP_DIR]] mac-setup-test.XXXXXXXX]]
+set env(HOME) $tmp
+set env(TMPDIR) $tmp
+set env(XDG_CONFIG_HOME) [file join $tmp .config]
+set stty_init "rows 24 columns 80"
+log_user 0
+# Respond to the cursor position query as a terminal emulator would.
+proc check {pattern} {
+    expect {
+        -exact "\033\[6n" { send -- "\033\[1;1R"; exp_continue -continue_timer }
+        -exact $pattern { return $expect_out(buffer) }
+        timeout { puts stderr "Timed out waiting for $pattern"; exit 1 }
+        eof { puts stderr "Exited before $pattern"; exit 1 }
+    }
+}
+proc key {k} { after 90; send -- $k }
+proc enter {} { key "\r" }
+proc down {} { key "\033\[B" }
+proc back {} { key "\033" }
+proc completed {{code 0}} {
+    expect eof
+    set result [lindex [wait] 3]
+    if {$result != $code} { puts stderr "Unexpected status $result"; exit 1 }
+}
+# Download at most once. The installer itself validates this archive on every run.
+if {![info exists env(MAC_SETUP_GUM_ARCHIVE)]} {
+    set env(MAC_SETUP_GUM_ARCHIVE) [file join $tmp gum.tar.gz]
+    exec /usr/bin/curl -q -fsSL --proto =https --max-time 90 -o $env(MAC_SETUP_GUM_ARCHIVE) https://github.com/charmbracelet/gum/releases/download/v0.17.0/gum_0.17.0_Darwin_arm64.tar.gz
+} else {
+    set env(MAC_SETUP_GUM_ARCHIVE) [file normalize $env(MAC_SETUP_GUM_ARCHIVE)]
+}
+
+proc begin {} {
+    check "Get started"
+    enter
+}
+proc category {n total} {
+    check "$n / $total"
+}
+# The branch, checkbox and label use separate terminal cells.
+proc child {branch mark label} {
+    check $branch
+    check $mark
+    check $label
+}
+# In NO_COLOR output the last cursor position before a label gives its row.
+proc adjacent {labels} {
+    set previous 0
+    foreach label $labels {
+        if {![regexp {\033\[([0-9]+);[0-9]+H[^\033]*$} [check $label] -> row]} {
+            error "Missing cursor position for $label"
+        }
+        if {$previous && $row != $previous + 1} {
+            error "Expected $label on the row after $previous, got $row"
+        }
+        set previous $row
+    }
+}
+proc codepage {} {
+    begin
+    category 1 1
+    check "Create ~/Code"
+    check "Space Toggle"
+    enter
+}
+proc approval {} {
+    check "Review your setup"
+    check "Continue"
+    enter
+    check "Type install to begin"
+}
+
+# Supply fixed inventory and intercept all changes inside this test process.
+# The piped tests below run the unmodified script.
+proc isolated {args} {
+    global spawn_id
+    spawn /bin/bash -c {
+        source ./install.sh || exit 1
+        setup_check_item() {
+            if [[ ${kind[$1]} == manual ]]; then return 12; fi
+            return 0
+        }
+        setup_requirements() { return 0; }
+        setup_run_item() {
+            case "${id[$1]}" in
+                code-dir|notion) return 0 ;;
+                *) exit 92 ;;
+            esac
+        }
+        setup_main "$@"
+        exit $?
+    } setup-test {*}$args
+}
+
+# A piped dry run uses the built-in pager and must work without a Gum archive.
+set before_preview [lsort [glob -nocomplain -directory $tmp * .*]]
+spawn /bin/bash -c {
+    unset GIT_CONFIG_GLOBAL LESS LESSOPEN LESSCLOSE
+    export LESSHISTFILE=- MAC_SETUP_GUM_ARCHIVE="$HOME/missing.tar.gz"
+    cat install.sh | /bin/bash -s -- --dry-run --only code-dir,git-ignore
+}
+check "Dry run"
+begin
+category 1 1
+check "2 of 2 selected"
+check "Space Toggle"
+key "i"
+check "Keep local checkouts"
+check {mkdir -p "$HOME/Code"}
+key "q"
+category 1 1
+check "Space Toggle"
+key " "
+check "1 of 2 selected"
+key " "
+check "2 of 2 selected"
+enter
+check "Review your setup"
+check "Global Git ignore file"
+check "Show plan"
+key "e"
+category 1 1
+check "Space Toggle"
+down
+check "✓  Global Git ignore file"
+key " "
+check "1 of 2 selected"
+enter
+check "Review your setup"
+check "Create ~/Code"
+check "Show plan"
+key "i"
+check {mkdir -p "$HOME/Code"}
+key "q"
+check "Show plan"
+enter
+expect {
+    -re {Type install to begin|Ready to install|Installing Homebrew|Setup complete} {
+        error "Dry run entered installation"
+    }
+    -exact "No changes made." {
+        set report $expect_out(buffer)
+        if {![regexp {Dry run.*Would set up.*Create ~/Code} $report] ||
+            [regexp {Global Git ignore file|Global ignore file|[.]config/git/ignore} $report]} {
+            error "Dry run ignored the edited selection"
+        }
+    }
+    timeout { error "Dry run never returned a plan" }
+    eof { error "Dry run exited without the final plan" }
+}
+completed
+spawn /bin/bash -c {
+    export MAC_SETUP_GUM_ARCHIVE="$HOME/missing.tar.gz"
+    /bin/bash install.sh --dry-run
+}
+check "Dry run"
+begin
+for {set n 1} {$n <= 7} {incr n} {
+    category $n 7
+    check "Space Toggle"
+    enter
+}
+check "Show plan"
+enter
+check "Dry run"
+check "Would set up"
+check "Create ~/Code"
+check "No changes made."
+completed
+puts stderr "ok  all seven pages in a download-free dry run"
+
+spawn /bin/bash -c {
+    export MAC_SETUP_GUM_ARCHIVE="$HOME/missing.tar.gz"
+    cat install.sh | /bin/bash -s -- --dry-run --only code-dir
+}
+check "Dry run"
+begin
+category 1 1
+check "Space Toggle"
+key " "
+check "0 of 1 selected"
+enter
+check "Nothing selected"
+key "q"
+check "Cancelled"
+completed
+if {[lsort [glob -nocomplain -directory $tmp * .*]] ne $before_preview} {
+    error "Dry run wrote to the test home"
+}
+puts stderr "ok  piped dry run, item details, edited plan, empty selection and cancel without writes"
+
+# Observe the focused row, both toggle directions and the synchronized description.
+isolated
+begin
+category 1 7
+check "brew install --formula git"
+child "├─" "✓" "Ask for Git name"
+child "╰─" "✓" "Global Git ignore file"
+check "Space Toggle"
+down
+check "Ask for Git name and email"
+check "Space Toggle"
+key " "
+check "9 of 10 selected"
+child "├─" "○" "Ask for Git name"
+child "╰─" "✓" "Global Git ignore file"
+key " "
+check "10 of 10 selected"
+check "Space Toggle"
+down
+check "Global Git ignore file"
+check "Space Toggle"
+down
+check "brew install --formula gh"
+key "i"
+check "Work with GitHub"
+check "brew install --formula gh"
+key "q"
+check "brew install --formula gh"
+key "g"
+check "brew install --formula git"
+key " "
+check "7 of 10 selected"
+child "├─" "○" "Ask for Git name"
+child "╰─" "○" "Global Git ignore file"
+enter
+category 2 7
+check "nvm install --lts"
+back
+category 1 7
+check "7 of 10 selected"
+key " "
+check "10 of 10 selected"
+child "├─" "✓" "Ask for Git name"
+child "╰─" "✓" "Global Git ignore file"
+enter
+for {set n 2} {$n <= 7} {incr n} {
+    category $n 7
+    check "Space Toggle"
+    enter
+}
+check "Review your setup"
+check "66 to set up"
+check "Git, Ask for Git name and email"
+check "1Password, Google Chrome"
+check "Required tools"
+check "Starship CLI, Mac App Store CLI"
+check "Continue "
+back
+category 7 7
+check "defaults write"
+enter
+check "Full plan"
+key "e"
+category 1 7
+check "Space Toggle"
+key " "
+check "7 of 10 selected"
+enter
+check "63 to set up"
+check "GitHub CLI, Sign in to GitHub"
+check "Full plan"
+key "\003"
+check "Setup stopped"
+completed 130
+puts stderr "ok  seven checklists, focus and commands, Space, Back, review, direct edit and interruption"
+
+# A tall terminal used to add a blank line after every shell option.
+set stty_init "rows 40 columns 126"
+isolated --only terminal,shell
+begin
+category 1 1
+check "15 of 15 selected"
+adjacent {ripgrep tmux snitch Ghostty {Oh My Zsh} {Git plugin} {macOS plugin}
+          {z directory jumping} {Terraform plugin} {Zsh autosuggestions}
+          {Additional Zsh completions} {Zsh syntax highlighting}
+          {Starship CLI} {Custom Starship prompt}}
+check "Space Toggle"
+for {set n 0} {$n < 5} {incr n} {
+    down
+    check "15 of 15 selected"
+}
+child "├─" "✓" "Git plugin"
+child "╰─" "✓" "Zsh syntax highlighting"
+check "Starship CLI"
+child "╰─" "✓" "Custom Starship prompt"
+down
+check "Space Toggle"
+key " "
+check "14 of 15 selected"
+check "Tab Collapse"
+# Fold from the first child, move past all the hidden choices, then reopen.
+key "\t"
+check "14 of 15 selected"
+check "Oh My Zsh  ▸  6/7"
+check "Tab Expand"
+down
+check "brew install --formula starship"
+key "\033\[A"
+check "Tab Expand"
+key "\t"
+check "14 of 15 selected"
+child "├─" "○" "Git plugin"
+child "├─" "✓" "macOS plugin"
+key " "
+check "7 of 15 selected"
+key " "
+check "14 of 15 selected"
+child "├─" "○" "Git plugin"
+child "├─" "✓" "macOS plugin"
+key "G"
+check "Space Toggle"
+key "\033\[A"
+check "Space Toggle"
+key " "
+check "12 of 15 selected"
+key " "
+check "14 of 15 selected"
+child "╰─" "✓" "Custom Starship prompt"
+down
+check "Space Toggle"
+key " "
+check "13 of 15 selected"
+enter
+check "13 to set up"
+check "Starship CLI"
+check "Full plan"
+key "q"
+check "Cancelled"
+completed
+set stty_init "rows 24 columns 80"
+puts stderr "ok  compact tall-terminal rows and independent Oh My Zsh and Starship choices"
+
+isolated --only notion
+begin
+category 1 1
+check "brew install --cask notion"
+key "a"
+check "0 of 1 selected"
+enter
+check "Nothing selected"
+check "Finish "
+enter
+check "Setup complete"
+check "0 completed"
+completed
+puts stderr "ok  clearing the last item"
+
+isolated --only code-dir,notion
+begin
+category 1 2
+check "Create ~/Code"
+enter
+category 2 2
+check "Notion"
+enter
+check "Create ~/Code"
+check "Notion"
+check "Full plan"
+key "i"
+check "Create ~/Code"
+key "q"
+check "Full plan"
+enter
+check "Type install to begin"
+key "install"
+enter
+check "Install 1 item on this Mac"
+check "Install "
+enter
+check "Setup complete"
+check "2 completed"
+completed
+puts stderr "ok  scoped pages, full plan and the next group"
+
+# Drive the real recovery menu after a failed first attempt.
+spawn /bin/bash -c {
+    source ./install.sh || exit 1
+    attempts=0
+    setup_run_item() {
+        attempts=$((attempts+1))
+        (( attempts == 2 ))
+    }
+    setup_main --only code-dir
+    exit $?
+} setup-retry
+codepage
+approval
+key "install"
+enter
+check "Retry this step"
+enter
+check "Setup complete"
+check "1 completed"
+completed
+puts stderr "ok  retry a failed task after typed approval"
+
+spawn /bin/bash -c {cat install.sh | /bin/bash -s -- --only code-dir}
+codepage
+approval
+enter
+check "Review your setup"
+back
+category 1 1
+check "Space Toggle"
+back
+check "Get started"
+back
+check "Cancelled"
+completed
+if {[file exists [file join $tmp Code]]} {error "Accidental Enter wrote to HOME"}
+puts stderr "ok  Enter cannot install, Back to review and exit via Welcome"
+
+# The only real action is mkdir inside the temporary test home.
+spawn /bin/bash -c {cat install.sh | /bin/bash -s -- --only code-dir}
+codepage
+approval
+key "install"
+enter
+check "Setup complete"
+completed
+if {![file isdirectory [file join $tmp Code]]} {error "Missing Code folder"}
+spawn /bin/bash -c {cat install.sh | /bin/bash -s -- --only code-dir}
+codepage
+check "No changes needed"
+check "Already present"
+check "Finish "
+enter
+check "1 already present"
+completed
+puts stderr "ok  typed approval, isolated directory creation and skip on rerun"
+
+# A parent can suppress its children without losing selections on Back.
+isolated --only gh,gh-login,uv,python-latest,python-315,python-314
+begin
+category 1 2
+check "GitHub CLI (gh)"
+child "╰─" "✓" "Sign in to GitHub"
+key " "
+check "0 of 2 selected"
+enter
+category 2 2
+check "Python (uv)"
+child "├─" "✓" "Latest stable"
+child "├─" "✓" "3.15"
+child "╰─" "✓" "3.14"
+back
+category 1 2
+check "0 of 2 selected"
+key " "
+check "2 of 2 selected"
+down
+check "gh auth login"
+key " "
+check "1 of 2 selected"
+enter
+category 2 2
+check "4 of 4 selected"
+key " "
+check "0 of 4 selected"
+down
+down
+down
+check "Python 3.14"
+key " "
+check "2 of 4 selected"
+child "├─" "○" "Latest stable"
+child "├─" "○" "3.15"
+child "╰─" "✓" "3.14"
+enter
+check "3 to set up"
+check "uv, Python 3.14"
+check "Full plan"
+down
+check "Full plan"
+key "e"
+category 2 2
+check "2 of 4 selected"
+key " "
+check "0 of 4 selected"
+enter
+check "1 to set up"
+check "Full plan"
+key "e"
+category 2 2
+check "0 of 4 selected"
+key " "
+check "2 of 4 selected"
+child "╰─" "✓" "3.14"
+enter
+check "3 to set up"
+check "Full plan"
+key "q"
+check "Cancelled"
+completed
+puts stderr "ok  nested Python and GitHub options, branch toggling, saved edits and independently selected children"
+
+isolated --only cursor,sublime-text,vscode,vlc
+begin
+category 1 2
+check "brew install --cask grok-build-app"
+check "Cursor (Grok Build)"
+check "Sublime Text"
+check "Visual Studio Code"
+enter
+category 2 2
+check "brew install --cask vlc"
+enter
+check "4 to set up"
+check "Full plan"
+key "q"
+check "Cancelled"
+completed
+puts stderr "ok  editor aliases and media player on two pages"
+
+# The narrowest layout must still offer the complete detail viewer.
+set stty_init "rows 14 columns 40"
+isolated --only pref-tiling
+begin
+category 1 1
+check "I Info"
+key "i"
+check "Turn off window tiling"
+key "q"
+category 1 1
+back
+check "Get started"
+back
+check "Cancelled"
+completed
+if {[llength [glob -nocomplain [file join $tmp mac-setup.*]]]} {error "Session cleanup failed"}
+puts stderr "ok  compact terminal details and cleanup"
+file delete -force -- $tmp
