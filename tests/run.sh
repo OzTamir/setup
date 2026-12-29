@@ -247,11 +247,13 @@ pass 'deferred App Store installs and profile follow-ups'
 
 (
     printf '%s\n' cpython-3.12.9-macos-aarch64-none > "$scratch/versions"
+    HOME="$tmp/existing-uv"; todo=(); login_path=/usr/bin:/bin
     mkdir -p "$HOME/.local/bin"
     ln -s /missing-fixture "$HOME/.local/bin/python3"
     uv() { echo "$*" >> "$tmp/uv-retry"; }
     setup_python 3.12
     [[ $(cat "$tmp/uv-retry") == 'python install --no-config 3.12.9' ]]
+    [[ ! -e "$HOME/.zprofile" && ${todo[0]} == *'.local/bin'* ]]
     if setup_stable_python latest <<< 'cpython-3.21.0b1-macos-aarch64-none'; then fail 'prerelease selected'; fi
 )
 pass 'existing Python links retained and preview builds excluded'

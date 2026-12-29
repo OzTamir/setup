@@ -2131,6 +2131,7 @@ setup_preflight() {
 
 setup_main() {
     local dry=0 resume_review=0 only='' status reply choice bold='' plain='' accent='' muted='' warn=''
+    local login_path=$PATH
     local item_count=0 group_count=0 need_clt need_brew selected_count ready present preserved manual
     local -a group_id title group id kind picked initial active label app requires phase stages plan remembered
     remembered=()
@@ -2338,6 +2339,7 @@ setup_stable_python() {
 
 setup_python() {
     local series=$1 resolved
+    local line='export PATH="$HOME/.local/bin:$PATH"'
     if [[ ! -s "$scratch/versions" ]]; then
         uv python list --no-config --color never --only-downloads --all-versions > "$scratch/uv-index" &&
             mv "$scratch/uv-index" "$scratch/versions" || return 1
@@ -2361,6 +2363,11 @@ setup_python() {
         uv python install --no-config "$resolved" || return 1
     else
         uv python install --no-config --default "$resolved" && touch "$scratch/python-default" || return 1
+    fi
+    # uv may have been present before setup, so no profile hook was created.
+    if [[ ":${login_path:-}:" != *":$HOME/.local/bin:"* ]] &&
+        ! grep -Fqx -- "$line" "$HOME/.zprofile" 2>/dev/null; then
+        setup_remind "Add to ~/.zprofile if needed  ·  $line"
     fi
     touch "$scratch/python-$resolved"
 }
