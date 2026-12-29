@@ -188,6 +188,13 @@ setup_check_package() {
             vlc) links=(vlc) ;;
             rex-app) links=(rex) ;;
             openlogi) links=(openlogi) ;;
+            obsidian) links=(obsidian) ;;
+            betterdisplay) links=(betterdisplaycli) ;;
+            blender) links=(blender) ;;
+            tailscale-app)
+                # The vendor package puts its launcher outside the Homebrew prefix.
+                path=/usr/local/bin/tailscale
+                if [[ -e "$path" || -L "$path" ]]; then return 11; fi ;;
         esac
         for command_name in "${links[@]}"; do
             path="$prefix/bin/$command_name"

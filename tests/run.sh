@@ -574,12 +574,15 @@ pass 'explanations for every item, command parity, privacy and unknown IDs'
     legacy_status=0
     brew_bin="$tmp/link-check/bin/brew"
     mkdir -p "$tmp/link-check/bin"
-    for link in cursor grok-build subl code code-tunnel vlc; do
+    for link in cursor grok-build subl code code-tunnel vlc obsidian betterdisplaycli blender; do
         case "$link" in
             cursor|grok-build) cask=grok-build-app; fixture_app='Grok Build.app' ;;
             subl) cask=sublime-text; fixture_app='Sublime Text.app' ;;
             code|code-tunnel) cask=visual-studio-code; fixture_app='Visual Studio Code.app' ;;
             vlc) cask=vlc; fixture_app=VLC.app ;;
+            obsidian) cask=obsidian; fixture_app=Obsidian.app ;;
+            betterdisplaycli) cask=betterdisplay; fixture_app=BetterDisplay.app ;;
+            blender) cask=blender; fixture_app=Blender.app ;;
         esac
         expect_status 0 setup_check_package "$cask" cask "$fixture_app"
         ln -s /missing-fixture "$tmp/link-check/bin/$link"
@@ -587,7 +590,7 @@ pass 'explanations for every item, command parity, privacy and unknown IDs'
         unlink "$tmp/link-check/bin/$link"
     done
 )
-pass 'default editors and VLC, Homebrew commands, standalone apps and legacy Cursor'
+pass 'editor defaults, Homebrew commands, standalone apps, legacy Cursor and cask launcher conflicts'
 
 (
     group_count=0; item_count=0
