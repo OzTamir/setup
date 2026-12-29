@@ -126,6 +126,17 @@ pass 'existing formula, standalone app and missing cask'
 )
 pass 'deferred App Store installs and profile follow-ups'
 
+(
+    printf '%s\n' cpython-3.12.9-macos-aarch64-none > "$scratch/versions"
+    mkdir -p "$HOME/.local/bin"
+    ln -s /missing-fixture "$HOME/.local/bin/python3"
+    uv() { echo "$*" >> "$tmp/uv-retry"; }
+    setup_python 3.12
+    [[ $(cat "$tmp/uv-retry") == 'python install --no-config 3.12.9' ]]
+    if setup_stable_python latest <<< 'cpython-3.21.0b1-macos-aarch64-none'; then fail 'prerelease selected'; fi
+)
+pass 'existing Python links retained and preview builds excluded'
+
 # Check the script stays inert if the final compound command is truncated.
 sed '$d' install.sh > "$tmp/incomplete"
 if /bin/bash "$tmp/incomplete" --dry-run > "$tmp/cut" 2>/dev/null; then fail 'missing guard'; fi
@@ -141,6 +152,28 @@ pass 'interrupted stream'
     [[ -z "$gum_bin" ]]
 )
 pass 'refused a corrupt Gum archive'
+
+(
+    export HOME="$tmp/retry"
+    scratch="$tmp/download"; mkdir -p "$HOME" "$scratch"
+    setup_checkout() {
+        mkdir -p "$3"
+        cat > "$3/nvm.sh" <<'STUB'
+nvm() {
+    if [[ $1 == install && ! -f "$scratch/network-ready" ]]; then return 1; fi
+    return 0
+}
+node() { return 0; }
+STUB
+    }
+    expect_status 1 setup_nvm
+    [[ ! -e "$HOME/.nvm" && ! -e "$HOME/.zshrc" ]]
+    touch "$scratch/network-ready"
+    setup_nvm
+    [[ -f "$HOME/.nvm/nvm.sh" && -f "$HOME/.zshrc" ]]
+    expect_status 11 setup_nvm
+)
+pass 'failed Node download leaves a clean retry path'
 
 (
     # Drive the actual welcome, checklist and review handlers without a TTY.

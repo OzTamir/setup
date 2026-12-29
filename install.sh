@@ -2034,6 +2034,66 @@ setup_local_bin() {
     setup_profile 'export PATH="$HOME/.local/bin:$PATH"'
 }
 
+setup_nvm() {
+    # Stage NVM v0.42.0 privately. A failed LTS download must remain retryable.
+    [[ ! -e "$HOME/.nvm" && ! -L "$HOME/.nvm" ]] || return 11
+    setup_checkout nvm-sh/nvm 2c3c81460220c3164d991cfcd68f130dc85e25e2 "$scratch/nvm" nvm.sh || return 1
+    (
+        export NVM_DIR="$scratch/nvm"
+        . "$NVM_DIR/nvm.sh" --no-use || exit 1
+        cd "$scratch" || exit 1
+        nvm install --lts || exit 1
+        if [[ ! -s "$NVM_DIR/alias/default" ]]; then nvm alias default 'lts/*' || exit 1; fi
+        node --version
+    ) || return 1
+    setup_enable_nvm || return 1
+    [[ ! -e "$HOME/.nvm" && ! -L "$HOME/.nvm" ]] &&
+        mv -n "$scratch/nvm" "$HOME/.nvm" && [[ ! -e "$scratch/nvm" ]]
+}
+
+# uv ships its own download index. Exclude prereleases and free-threaded builds.
+setup_stable_python() {
+    awk -F- -v series="$1" '
+        $1 == "cpython" && $2 ~ /^3\.[0-9]+\.[0-9]+$/ {
+            split($2,v,/[.]/)
+            if (series != "latest" && ("3." v[2]) != series) next
+            if (!best || v[2]+0 > minor || (v[2]+0 == minor && v[3]+0 > patch)) {
+                best=$2; minor=v[2]+0; patch=v[3]+0
+            }
+        }
+        END { if (!best) exit 1; print best }
+    '
+}
+
+setup_python() {
+    local series=$1 resolved
+    if [[ ! -s "$scratch/versions" ]]; then
+        uv python list --no-config --color never --only-downloads --all-versions > "$scratch/uv-index" &&
+            mv "$scratch/uv-index" "$scratch/versions" || return 1
+    fi
+    resolved=$(setup_stable_python "$series" < "$scratch/versions") || {
+        printf 'uv has no stable CPython match for %s.\n' "$series" >&2
+        return 1
+    }
+    if [[ -f "$scratch/python-$resolved" ]]; then return 10; fi
+    if [[ -x "$HOME/.local/share/uv/python/cpython-$resolved-macos-aarch64-none/bin/python3" ]]; then
+        return 10
+    fi
+    local executable="$HOME/.local/bin/python${resolved%.*}"
+    if [[ -e "$executable" || -L "$executable" ]]; then
+        printf '  Keeping an existing Python executable or link.\n'
+        return 11
+    fi
+    printf '  Resolved %s to CPython %s.\n' "$series" "$resolved"
+    if [[ -f "$scratch/python-default" || -e "$HOME/.local/bin/python" || -L "$HOME/.local/bin/python" ||
+          -e "$HOME/.local/bin/python3" || -L "$HOME/.local/bin/python3" ]]; then
+        uv python install --no-config "$resolved" || return 1
+    else
+        uv python install --no-config --default "$resolved" && touch "$scratch/python-default" || return 1
+    fi
+    touch "$scratch/python-$resolved"
+}
+
 setup_git_ignore() {
     if git config --global --get core.excludesFile >/dev/null; then
         printf '  Keeping the configured global excludes file.\n'
@@ -2112,6 +2172,10 @@ unset _mac_setup_enabled _mac_setup_plugins
 ZSH
     setup_hook "$HOME/.zshrc" '[[ -r "$HOME/.config/mac-setup/init.zsh" ]] && source "$HOME/.config/mac-setup/init.zsh"' &&
         setup_create "$root/enabled/$1" </dev/null
+}
+
+setup_enable_nvm() {
+    setup_shell_enable nvm
 }
 
 setup_shell_task() {
