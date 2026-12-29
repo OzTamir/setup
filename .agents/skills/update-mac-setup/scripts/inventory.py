@@ -80,8 +80,6 @@ def tools():
         (".local/bin/npx", "user npx launcher"),
         (".local/bin/codex", "Codex CLI"),
         (".local/bin/uv", "uv"),
-        (".local/share/uv/tools/mlx-audio", "mlx-audio"),
-        (".local/share/uv/tools/mlx-whisper", "mlx-whisper"),
         (".oh-my-zsh/oh-my-zsh.sh", "Oh My Zsh"),
     ]:
         if (HOME / relative).exists():
