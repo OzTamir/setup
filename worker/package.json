@@ -1,0 +1,15 @@
+{
+  "name": "setup-tamir-sh",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bash -n ../install.sh && npm run build && node --test worker.test.js",
+    "build": "cf build",
+    "deploy": "cf deploy --prebuilt"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.2.3",
+    "cf": "1.4.0",
+    "vite": "8.4.6"
+  }
+}
