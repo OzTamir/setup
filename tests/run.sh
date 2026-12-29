@@ -34,6 +34,7 @@ scratch="$tmp"; accent=''; warn=''; muted=''; bold=''; plain=''; in_screen=0
 brew_bin="$tmp/prefix/bin/brew"
 unset GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
 stages=(Dev Shell Apps Creative System)
+setup_dimensions() { rows=24; cols=80; }
 expect_status() {
     local want=$1 got=0; shift
     "$@" || got=$?
@@ -72,6 +73,165 @@ sed '$d' install.sh > "$tmp/incomplete"
 if /bin/bash "$tmp/incomplete" --dry-run > "$tmp/cut" 2>/dev/null; then fail 'missing guard'; fi
 [[ ! -s "$tmp/cut" ]]
 pass 'interrupted stream'
+
+(
+    # Drive the actual welcome, checklist and review handlers without a TTY.
+    only=''; resume_review=0; group_count=0; item_count=0
+    setup_check_item() { if [[ ${kind[$1]} == manual ]]; then return 12; fi; return 0; }
+    setup_catalog
+    initial=("${picked[@]}")
+    ui_start() {
+        nav_view=$1; frame=''; vx=0; vy=0
+        vw=$nav_width; vh=30; first=5; last=27; foot=29
+    }
+    ui_show() {
+        local view idx
+        (( nav_pos < ${#nav_keys[@]} )) || fail "unexpected screen after $trace"
+        case "$nav_view" in
+            0) view=W ;;
+            1)
+                view=$b
+                [[ $number == "$((page+1))" && $frame == *"$number / $total"* ]] || fail 'wrong page counter'
+                for idx in "${visible[@]}"; do
+                    [[ -z $only || ${initial[idx]} == 1 ]] || fail "out-of-scope item ${id[idx]}"
+                done ;;
+            2) view=R ;;
+            *) fail "unexpected wizard view $nav_view" ;;
+        esac
+        if [[ $view != "$previous" ]]; then trace+=" $view"; previous=$view; fi
+        key=${nav_keys[nav_pos]}; nav_pos=$((nav_pos+1))
+        case "$key" in
+            focus-git)
+                [[ $frame == *'brew install --formula git'* ]] || fail 'missing focused Git command'
+                key=down ;;
+            focus-gh)
+                [[ $frame == *'brew install --formula gh'* && $frame != *'brew install --formula git'* ]] ||
+                    fail 'description did not follow focus'
+                key=space ;;
+            verify-fold)
+                [[ $frame == *'Git  ▸  1/2'* && $frame != *'Global Git ignore file'* ]] ||
+                    fail 'fold lost choices or still shows children'
+                key=tab ;;
+        esac
+    }
+    navigate() {
+        local expected=$1 previous='' trace='' nav_pos=0 nav_view
+        local -a nav_keys
+        shift; nav_keys=("$@")
+        expect_status 0 setup_plan
+        [[ $trace == "$expected" && $nav_pos == "${#nav_keys[@]}" ]] || fail "wizard path:$trace"
+    }
+
+    nav_width=96
+    navigate ' W 0 1 0 1 2 3 4 5 6 R 6 R 1 R' \
+        enter focus-git down down focus-gh enter back enter enter enter enter enter enter enter \
+        back enter down e enter enter
+    [[ ${id[1]} == gh && ${picked[1]} == 0 ]] || fail 'Back lost a selection'
+
+    only=git,git-identity,git-ignore,omz
+    setup_only "$only"; initial=("${picked[@]}")
+    navigate ' W 0 2 0 2 R 0 R' enter down space tab enter back enter enter e verify-fold enter enter
+    [[ $ready == 3 && $selected_count == 3 ]] || fail 'review changed folded selections'
+    for ((idx=0; idx<item_count; idx++)); do
+        case "${id[idx]}" in
+            git-identity) [[ ${plan[idx]} == off ]] || fail 'identity was restored unexpectedly' ;;
+            git-ignore|git|omz) [[ ${plan[idx]} == new ]] || fail 'fold lost an item' ;;
+        esac
+    done
+
+    # The checked CLI is still only implicit until the prompt is cleared.
+    only=''; group_count=0; item_count=0
+    setup_catalog; initial=("${picked[@]}")
+    navigate ' W 0 1 2 3 4 5 6 R' enter enter enter end tab enter enter enter enter enter enter
+    [[ ${picked[*]} == "${initial[*]}" ]] || fail 'fold changed default choices'
+    setup_check_item() { if [[ ${id[$1]} == prompt ]]; then return 11; fi; return 0; }
+    setup_resolve; setup_scan
+    for ((idx=0; idx<item_count; idx++)); do
+        if [[ ${id[idx]} == starship ]]; then
+            [[ ${plan[idx]} == off ]] || fail 'protected prompt would install Starship'
+        fi
+    done
+
+    # A group may span pages. Implicit tools must not add editable pages.
+    nav_width=48
+    only=dev,notion,xcode,pref-period
+    setup_only "$only"; initial=("${picked[@]}")
+    navigate ' W 0 1 3 6 R' enter enter enter enter enter enter
+    [[ ${picked[*]} == "${initial[*]}" ]] || fail 'scoped selections changed'
+    resume_review=1
+    navigate ' R' enter
+    resume_review=0
+    nav_keys=(back); nav_pos=0
+    expect_status 2 setup_plan
+)
+pass 'seven pages, focus, toggle, back, direct edit, scoped groups, resume and quit'
+
+(
+    only=''; resume_review=0; group_count=0; item_count=0
+    setup_check_item() { if [[ ${kind[$1]} == manual ]]; then return 12; fi; return 0; }
+    setup_catalog
+    setup_welcome() { choice=start; }
+    setup_category() { choice=next; }
+    setup_review() { setup_review_data; review_count=$total; choice=continue; }
+    initial=("${picked[@]}")
+    expect_status 0 setup_plan
+    [[ $review_count == 7 && ${entries[0]} == 'Git, Ask for Git name and email, Global Git ignore file, GitHub CLI, Sign in to GitHub,'* ]]
+    [[ ${entries[6]} != *'Show hidden files'* && ${names[7]} == 'Required tools' ]]
+    [[ ${entries[7]} == 'Starship CLI, Mac App Store CLI' && ${entries[8]} == 'Apple Command Line Tools, Homebrew' ]]
+
+    setup_check_item() {
+        case "${id[$1]}" in
+            git) return 10 ;;
+            pref-period) return 11 ;;
+            home-end) return 12 ;;
+            *) return 0 ;;
+        esac
+    }
+    only=git,gh,notion,pref-period,home-end
+    setup_only "$only"; initial=("${picked[@]}")
+    expect_status 0 setup_plan
+    [[ $review_count == 3 && $ready == 2 && ${entries[0]} == 'GitHub CLI' && ${entries[1]} == Notion ]]
+    [[ ${entries[2]} == 'Nothing to set up' && -z ${entries[3]:-} && ${names[4]} == 'If missing' ]]
+    [[ ${names[5]} == 'Already present' && ${entries[5]} == Git ]]
+    [[ ${names[6]} == 'Left unchanged' && ${entries[6]} == 'No double-space period' ]]
+    [[ ${names[7]} == Reminders && ${entries[7]} == 'Home and End keys' ]]
+
+    only=git,pref-period,home-end
+    setup_only "$only"; initial=("${picked[@]}")
+    expect_status 0 setup_plan
+    [[ $ready == 0 && $review_count == 2 && -z ${names[2]:-} && -z ${names[3]:-} ]] ||
+        fail 'protected or present items requested new tools'
+)
+pass 'review separates pending work, dependencies, existing items, protected settings and reminders'
+
+(
+    # Use the reviewed snapshot even for a child selected without its parent.
+    dry=1; group_count=0; item_count=0
+    setup_catalog
+    only=python-314,git,pref-period,home-end
+    setup_only "$only"; initial=("${picked[@]}")
+    setup_check_item() {
+        case "${id[$1]}" in
+            git) return 10 ;;
+            pref-period) return 11 ;;
+            home-end) return 12 ;;
+            *) return 0 ;;
+        esac
+    }
+    setup_resolve; setup_scan
+    setup_check_item() { fail 'plan rechecked the Mac'; }
+    for cols in 40 80 120; do
+        report=$(setup_dry_summary)
+        [[ $report == *'Would set up  ·  2'*'Python 3.14'*'Required tools'*'uv'*'If missing'*'Homebrew'* ]]
+        [[ $report == *'Already present'*'Git'*'Left unchanged'*'No double-space period'*'Reminders'*'Home and End keys'* ]]
+        [[ $report != *'Python 3.15'* && $report != *'Nothing to set up'* ]]
+    done
+    for ((i=0; i<item_count; i++)); do picked[i]=0; done
+    setup_resolve; setup_scan
+    report=$(setup_dry_summary)
+    [[ $report == *'Nothing selected.'*'No changes made.'* && $report != *'Homebrew'* ]]
+)
+pass 'dry-run report retains prerequisites, skips, protected items, reminders and empty choices'
 
 (
     HOME="$tmp/explanations only"
@@ -147,3 +307,17 @@ pass 'explanations for every item, command parity, privacy and unknown IDs'
     done
 )
 pass 'scoped GitHub login and Python 3.14 with missing or existing gh and uv'
+
+(
+    group_count=0; item_count=0
+    setup_catalog
+    setup_check_item() { return 0; }
+    for only in git-identity git-ignore; do
+        setup_only "$only"; initial=("${picked[@]}")
+        setup_resolve; setup_scan
+        setup_route; setup_review_data
+        [[ $ready == 1 && $need_brew == 0 && $total == 1 && ${entries[0]} != 'Nothing to set up' ]] ||
+            fail "$only requires an unrelated Git installation"
+    done
+)
+pass 'Git settings remain independently selectable without Homebrew Git'

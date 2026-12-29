@@ -40,7 +40,7 @@ setup_usage() {
     cat <<'HELP'
 Mac setup  ·  Apple Silicon, macOS 15 or later
 
-  /bin/bash install.sh --dry-run          Print the proposed changes
+  /bin/bash install.sh --dry-run          Choose items and print the plan only
   /bin/bash install.sh --list             Tab-separated catalog with IDs
   /bin/bash install.sh --explain ID       Explain a command or setting
   /bin/bash install.sh --only ID,ID       Review only these groups or items
@@ -364,6 +364,331 @@ setup_preview() {
     printf '\n'
 }
 
+# Screen navigation. Run the widgets on a real terminal, reserving stdout for results.
+setup_dimensions() {
+    local size
+    size=$(stty size 2>/dev/null) || size=''
+    read -r rows cols <<< "$size"
+    (( rows > 0 )) || rows=24
+    (( cols > 0 )) || cols=80
+    width=$((cols - 6))
+    if (( width < 34 || rows < 14 )); then
+        setup_leave_screen
+        printf 'Enlarge Terminal to at least 40 columns and 14 rows, then restart setup.\n' >&2
+        exit 2
+    fi
+}
+
+# Gum owns prompts, the document viewer and package spinners. Checklists use
+# one terminal frame so the focused row and its explanation move together.
+ui_restore() {
+    if [[ -n "${saved_tty:-}" ]]; then
+        /bin/stty "$saved_tty" 2>/dev/null || :
+        saved_tty=''
+    fi
+}
+
+setup_leave_screen() {
+    ui_restore
+    if [[ ${in_screen:-0} == 1 ]]; then
+        printf '\033[0m\033[?25h\033[?1049l'
+        in_screen=0
+    fi
+}
+
+ui_key() {
+    local ch tail='' next LC_ALL=C
+    IFS= read -r -n 1 ch || setup_ui_error 130
+    case "$ch" in
+        $'\033')
+            # Bash 3.2 has no fractional read timeout. VTIME distinguishes
+            # a lone Escape from an arrow without consuming the next key.
+            /bin/stty min 0 time 1 || exit 2
+            while (( ${#tail} < 12 )); do
+                next=$(/bin/dd bs=1 count=1 2>/dev/null) || exit 2
+                [[ -n "$next" ]] || break
+                tail+=$next
+                case "$tail" in '['|O|*';'|*[0-9]) continue ;; *) break ;; esac
+            done
+            /bin/stty min 1 time 0 || exit 2
+            case "$tail" in
+                '') key=back ;; '['*A|OA) key=up ;; '['*B|OB) key=down ;;
+                '['*C|OC) key=right ;; '['*D|OD) key=left ;;
+                '[H'|'[1~'|OH) key=home ;; '[F'|'[4~'|OF) key=end ;;
+                '[5~') key=pgup ;; '[6~') key=pgdown ;; *) key=ignore ;;
+            esac ;;
+        ''|$'\r') key=enter ;;
+        $'\t') key=tab ;;
+        ' ') key=space ;;
+        $'\003') setup_ui_error 130 ;;
+        *) key=$ch ;;
+    esac
+}
+
+# All coordinates are relative to a centered viewport. Paint once per key.
+ui_put() {
+    local y=$1 x=$2 fg=$3 value=$4 bg=${5:-233} size=${6:-0} weight=${7:-0} pad='' seq
+    (( y > 0 && y <= vh && x > 0 && x <= vw )) || return 0
+    if (( size > 0 )); then
+        if (( ${#value} > size )); then value="${value:0:size-1}…"; fi
+        printf -v pad '%*s' "$((size-${#value}))" ''
+    fi
+    value=$value$pad
+    if (( ${#value} > vw-x+1 )); then value=${value:0:vw-x+1}; fi
+    printf -v seq '\033[%d;%dH' "$((vy+y))" "$((vx+x))"
+    frame+=$seq
+    if [[ -n "$plain" ]]; then
+        frame+=$'\033['"0;${weight};38;5;${fg};48;5;${bg}m"
+    fi
+    frame+=$value
+}
+
+ui_rule() {
+    local rule
+    printf -v rule '%*s' "$vw" ''
+    ui_put "$1" 1 239 "${rule// /─}"
+}
+
+ui_start() {
+    local step=$1 label=$2 tag right i
+    setup_dimensions
+    if [[ -z "${saved_tty:-}" ]]; then
+        saved_tty=$(/bin/stty -g) || exit 2
+        /bin/stty -echo -icanon isig min 1 time 0 || exit 2
+    fi
+    if (( !in_screen )); then printf '\033[?1049h'; in_screen=1; fi
+    vw=$((cols-4)); vh=$rows
+    (( vw <= 122 )) || vw=122
+    (( vh <= 40 )) || vh=40
+    vx=$(((cols-vw)/2)); vy=$(((rows-vh)/2))
+    frame=$'\033[?25l\033[H'
+    if [[ -n "$plain" ]]; then frame+=$'\033[0;48;5;233m'; fi
+    frame+=$'\033[2J'
+    top=2; foot=$((vh-1))
+    if (( vh < 19 )); then top=1; foot=$vh; fi
+    ui_put "$top" 2 111 '◈' 233 0 1
+    ui_put "$top" 4 255 'Mac Setup' 233 0 1
+    tag=' macOS '
+    if (( dry )); then tag=' Dry run '; fi
+    if [[ -z "$plain" ]]; then tag="[$tag]"; fi
+    ui_put "$top" "$((vw-${#tag}))" 153 "$tag" 237 0 1
+    if (( vw >= 68 )); then
+        local -a steps
+        steps=(Welcome Customize Review Install)
+        if (( dry )); then steps[3]=Summary; fi
+        right=$(((vw-42)/2+1))
+        for ((i=0; i<4; i++)); do
+            label=${steps[i]}
+            if (( i < step )); then
+                ui_put "$top" "$right" 115 "✓ $label"
+            elif (( i == step )); then
+                ui_put "$top" "$right" 153 "● $label" 233 0 1
+            else
+                ui_put "$top" "$right" 246 "  $label"
+            fi
+            right=$((right+${#label}+4))
+        done
+    elif (( ${#label} <= vw-25 )); then
+        ui_put "$top" 16 153 "$label" 233 0 1
+    fi
+    ui_rule "$((top+1))"
+    if (( vh >= 17 )); then ui_rule "$((foot-1))"; fi
+    first=$((top+3)); last=$((foot-3))
+    if (( vh < 22 )); then first=$((top+2)); last=$((foot-2)); fi
+    if (( vh < 17 )); then last=$((foot-1)); fi
+}
+
+ui_show() {
+    printf '%s\033[0m' "$frame"
+    ui_key
+}
+
+ui_footer() {
+    local keys=$1 button=$2 tx
+    if [[ "$button" == 'Get started' && $vw -ge 52 ]]; then
+        button="  $button   Enter ↵  "
+    else
+        button="  $button  ↵  "
+    fi
+    if [[ -z "$plain" ]]; then button="[$button]"; fi
+    tx=$((vw-${#button}))
+    ui_put "$foot" 2 249 "$keys" 233 "$((tx-3))"
+    if [[ -n "$plain" && ${#keys} -le $((tx-3)) ]]; then
+        local shortcut word at=2
+        for word in $keys; do
+            shortcut=${keys%%"$word"*}
+            at=$((at+${#shortcut}))
+            case "$word" in
+                Esc|↑↓|Space|Tab|A|E|I|Q|S)
+                    ui_put "$foot" "$at" 153 "$word" 233 0 1 ;;
+            esac
+            keys=${keys#*"$word"}
+            at=$((at+${#word}))
+        done
+    fi
+    ui_put "$foot" "$tx" 16 "$button" 111 0 1
+}
+
+# A small landscape drawn in half cells. Each pair of rows is one line.
+ui_mac() {
+    local y=$1 x=$2 i j p q fg bg run start
+    local -a art ink
+    ink=(17 18 19 25 62 104 141 183 222 225 147 111 75 68 61 60)
+    art=(
+        22222222222222222222222222
+        33333333333333333333333333
+        44444494444444444444444444
+        55555555555555555885555555
+        66666666666666668888666666
+        77777777777777778888777777
+        999999999A99999998899999A9
+        88888888AAA88888888888AAAA
+        777AA77ABBBBA7777777AABBBA
+        6AABBAABBBBBAA6666AABBBBBB
+        BBBCCBBBBBCCCCBAAABBBCCCCC
+        CCCCDCCCDDCCCCCBBBCCCCCDDD
+        DDDDDDDEEDDDDDDDCCDDDDEEEE
+        EEEEEEEEFFEEDEDDEEEEEEFFFF
+    )
+    if [[ -z "$plain" ]]; then
+        ui_put "$y" "$x" 255 '╭──────────────────────────╮'
+        ui_put "$((y+1))" "$x" 255 '│                          │'
+        ui_put "$((y+2))" "$x" 255 '│          >_              │'
+        ui_put "$((y+3))" "$x" 255 '│                          │'
+        ui_put "$((y+4))" "$x" 255 '╰──────────────────────────╯'
+        ui_put "$((y+5))" "$((x-2))" 255 '╰───────────╴      ╶───────────╯'
+        return
+    fi
+    ui_put "$y" "$x" 249 '╭──────────────────────────╮'
+    for ((i=0;i<7;i++)); do
+        ui_put "$((y+i+1))" "$x" 249 '│                          │'
+        j=0
+        while (( j < 26 )); do
+            p=${art[2*i]:j:1}; q=${art[2*i+1]:j:1}
+            fg=${ink[16#$p]}; bg=${ink[16#$q]}; start=$j; run=''
+            while (( j < 26 )) && [[ ${art[2*i]:j:1} == "$p" && ${art[2*i+1]:j:1} == "$q" ]]; do
+                run+='▀'; j=$((j+1))
+            done
+            ui_put "$((y+i+1))" "$((x+1+start))" "$fg" "$run" "$bg"
+        done
+    done
+    ui_put "$((y+8))" "$((x-2))" 251 '▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀'
+    ui_put "$((y+8))" "$((x+10))" 245 '▀▀▀▀▀▀▀▀'
+    ui_put "$((y+1))" "$((x-3))" 153 '✦'
+    ui_put "$((y+6))" "$((x+30))" 183 '✦'
+}
+
+setup_welcome() {
+    local total=$1 key x y middle offset message
+    while :; do
+        ui_start 0 Welcome
+        middle=$(((first+last)/2))
+        if (( vw >= 74 && last-first >= 9 )); then
+            offset=$(((vw-74)/2))
+            ui_mac "$((middle-4))" "$((offset+4))"
+            x=$((offset+40)); y=$((middle-3))
+        else
+            x=$(((vw-34)/2+1)); y=$((middle-3))
+            if (( last-first >= 16 )); then
+                ui_mac "$((middle-8))" "$((x+3))"
+                y=$((middle+2))
+            fi
+        fi
+        ui_put "$y" "$x" 255 'Set up your Mac' 233 0 1
+        if (( total == 1 )); then message='in one checklist.'
+        else message="across $total checklists."; fi
+        ui_put "$((y+2))" "$x" 252 'Choose apps, tools and settings'
+        ui_put "$((y+3))" "$x" 252 "$message"
+        if (( dry )); then
+            ui_put "$((y+5))" "$x" 115 'Preview your choices' 233 0 1
+            ui_put "$((y+6))" "$x" 248 'No downloads or changes.'
+        else
+            ui_put "$((y+5))" "$x" 115 'Review before installing' 233 0 1
+            ui_put "$((y+6))" "$x" 248 'Existing settings are kept.'
+        fi
+        ui_footer 'Esc  Quit' 'Get started'
+        ui_show
+        case "$key" in
+            enter|right) choice=start; return ;;
+            back|q) choice=quit; return ;;
+        esac
+    done
+}
+
+setup_ui_error() {
+    local code=$1
+    setup_leave_screen
+    if (( code == 130 && dry )); then
+        printf '\nDry run cancelled. No changes made.\n'
+    elif (( code == 130 )); then
+        printf '\nSetup stopped. Completed changes remain in place.\n'
+    else
+        printf 'The menu closed unexpectedly (exit %s). Stopping safely.\n' "$code" >&2
+    fi
+    exit "$code"
+}
+
+# Short names keep each checkbox on one line, even in a narrow Terminal window.
+setup_option_label() {
+    local key=$1
+    text=$2
+    case "$key" in
+        git) text='Git' ;;
+        gh) text='GitHub CLI' ;;
+        nvm) text='Node.js LTS and NVM' ;;
+        pnpm) text='pnpm' ;;
+        pipx) text='pipx' ;;
+        code-dir) text='Create ~/Code' ;;
+        uv) text='uv' ;;
+        python-latest) text='Latest stable Python' ;;
+        python-3*) text="Python 3.${key#python-3}" ;;
+        plugin-terraform) text='Terraform plugin' ;;
+        starship) text='Starship CLI' ;;
+        prompt) text='Custom Starship prompt' ;;
+        git-ignore) text='Global Git ignore file' ;;
+        git-identity) text='Ask for Git name and email' ;;
+        adobe-creative-cloud) text='Adobe Creative Cloud' ;;
+        autodesk-fusion) text='Autodesk Fusion' ;;
+        mas) text='Mac App Store CLI' ;;
+        amphetamine) text='Amphetamine' ;;
+        xcode) text='Xcode' ;;
+        pref-dark) text='Dark appearance' ;;
+        pref-scroll) text='Natural scrolling off' ;;
+        pref-recents) text='Hide recent apps in the Dock' ;;
+        pref-tiling) text='Turn off window tiling' ;;
+        pref-icons) text='Finder icon view' ;;
+        pref-drives) text='External drives on desktop' ;;
+        pref-hidden) text='Show hidden files' ;;
+        pref-extensions) text='Show filename extensions' ;;
+        pref-screenshots) text='Save to ~/Screenshots' ;;
+        pref-period) text='No double-space period' ;;
+        power-sleep) text='Power adapter sleep' ;;
+        input-source) text='Language shortcut' ;;
+        home-end) text='Home and End keys' ;;
+        volumes) text='Show /Volumes' ;;
+        gh-login) text='Sign in to GitHub' ;;
+    esac
+}
+
+# The seven pages only control presentation. Stable catalog groups remain
+# valid for --only and determine execution order independently of the UI.
+setup_page_for() {
+    case "${id[$1]}" in
+        nvm|pnpm|pipx|uv|python-*) bucket=1 ;;
+        xcode) bucket=0 ;;
+        *)
+            case "${group_id[group[$1]]}" in
+                dev|version-control|accounts|editors) bucket=0 ;;
+                terminal|shell) bucket=2 ;;
+                everyday|work) bucket=3 ;;
+                assistants|utilities|store) bucket=4 ;;
+                media) bucket=5 ;;
+                desktop|tweaks) bucket=6 ;;
+                *) return 1 ;;
+            esac ;;
+    esac
+}
+
 setup_explain_id() {
     local i about action note token
     setup_alias "$1"
@@ -380,6 +705,598 @@ setup_explain_id() {
     done
     printf 'Unknown item. Use --list for available IDs.\n' >&2
     return 2
+}
+
+# Wrap words for the available column, preserving intentional line breaks.
+ui_wrap() {
+    local rest fragment part
+    wrapped=()
+    while IFS= read -r rest; do
+        while (( ${#rest} > $1 )); do
+            fragment=${rest:0:$1}
+            part=${fragment% *}
+            [[ -n "$part" ]] || part=$fragment
+            wrapped+=("$part")
+            rest=${rest:${#part}}; rest=${rest# }
+        done
+        wrapped+=("$rest")
+    done <<< "$2"
+}
+
+# The read-only path needs no bootstrap. Use the system pager without
+# history, user configuration, editor commands or shell escapes.
+setup_pager() {
+    if (( dry )); then
+        /usr/bin/env -i PATH=/usr/bin:/bin TERM="$TERM" LC_ALL=en_US.UTF-8 \
+            LESSSECURE=1 LESSHISTFILE=- /usr/bin/less -R -P'↑↓ Scroll    q Return'
+    else
+        "$gum_bin" pager --soft-wrap --show-line-numbers=false --help.foreground=248 --match.foreground=111
+    fi
+}
+
+ui_explanation() {
+    local i=$1 x=$2 y=$3 w=$4 end=$5 expanded=$6
+    local about action note text label_type fg j block body status='' badge=115
+    local -a wrapped
+    setup_explain "$i" || return 1
+    setup_option_label "${id[i]}" "${label[i]}"
+    if [[ -n ${last_child[i]} ]]; then
+        case "${id[i]}" in
+            git) note='Turning off Git also skips the selected Git settings.' ;;
+            uv) text='Python (uv)'
+                about='Pick one or more Python versions. Leave them all off for uv alone.'
+                note='Turning Python off skips uv and every version.' ;;
+            gh) note='Sign-in is optional. Turning off GitHub CLI also skips sign-in.' ;;
+            omz) note='Choose plugins individually. Turning off Oh My Zsh skips all its plugins.' ;;
+            starship) note='Clear the custom prompt to install the CLI alone.' ;;
+        esac
+        if (( folded[i] )); then note="Press Tab to show the nested options. $note"; fi
+    elif (( parent[i] >= 0 )) && (( !checks[parent[i]] )); then
+        case "${id[i]}" in
+            git-identity|git-ignore) note="Selecting this also selects Git. $note" ;;
+            python-*) note="Selecting this version enables Python and uv. $note" ;;
+            gh-login) note='Selecting this also enables GitHub CLI. You can sign in later.' ;;
+            plugin-*) note="Selecting this also enables Oh My Zsh. $note" ;;
+            prompt) note='Selecting the custom prompt also enables the Starship CLI.' ;;
+        esac
+    fi
+    case "${inspection[i]}" in
+        10) status='Already present. Setup will skip this item.' ;;
+        11) status='Existing setup protected. This item will be skipped.'; badge=222 ;;
+        12) status='Reminder only. You make this change yourself.'; badge=222 ;;
+    esac
+    case "${requires[i]}" in
+        omz) if (( parent[i] < 0 )); then note="Requires Oh My Zsh. $note"; fi ;;
+        gh) note="Requires GitHub CLI. $note" ;;
+        mas) note="Requires the App Store CLI. $note" ;;
+    esac
+    if [[ -n "$status" ]]; then note="$status $note"; fi
+    label_type='Setup steps'
+    case "${kind[i]}" in
+        formula|cask) label_type='Homebrew command' ;;
+        manual) label_type='Manual step' ;;
+        *) case "${id[i]}" in pref-*) label_type='System settings' ;; xcode|amphetamine) label_type='App Store command' ;; esac ;;
+    esac
+    if (( expanded )); then
+        setup_leave_screen
+        if { printf '\n  %s%s%s\n\n%s\n\n%s%s%s\n%s\n\n%s\n' "$bold" "$text" "$plain" "$about" "$accent" "$label_type" "$plain" "$action" "$note"
+             if [[ ${kind[i]} == formula || ${kind[i]} == cask ]]; then
+                 printf '\nHomebrew and Apple Command Line Tools are prepared if missing.\n'
+             fi
+             printf '\nPress q to return to your choices.\n'
+           } | setup_pager; then return 0; else j=$?; fi
+        (( j == 1 )) || setup_ui_error "$j"
+        return 0
+    fi
+    for ((j=y; j<=end; j++)); do ui_put "$j" "$x" 255 '' 235 "$w"; done
+    x=$((x+2)); w=$((w-4))
+    if (( end-y >= 12 )); then y=$((y+1)); fi
+    ui_put "$y" "$x" 255 "$text" 235 "$w" 1
+    y=$((y+1))
+    for block in purpose command tip; do
+        case "$block" in
+            purpose) body=$about; fg=252 ;;
+            command)
+                if (( y+2 <= end )); then y=$((y+1)); fi
+                if (( y+1 <= end )); then
+                    ui_put "$y" "$x" 249 "$label_type" 235 "$w" 1; y=$((y+1))
+                fi
+                body=$action; fg=153 ;;
+            tip)
+                if (( y+1 > end )); then break; fi
+                y=$((y+1)); body=$note; fg=248
+                if [[ -n "$status" ]]; then fg=$badge; fi ;;
+        esac
+        ui_wrap "$w" "$body"
+        for ((j=0; j<${#wrapped[@]}; j++)); do
+            (( y <= end )) || return 0
+            if (( y == end && j+1 < ${#wrapped[@]} )); then
+                ui_put "$y" "$x" 153 'i  Show full details' 235 "$w"; return 0
+            fi
+            ui_put "$y" "$x" "$fg" "${wrapped[j]}" 235 "$w"
+            y=$((y+1))
+        done
+    done
+}
+
+ui_rail() {
+    local i y=$first fg text
+    ui_put "$y" 2 248 'SETUP' 233 0 1
+    y=$((y+2))
+    for ((i=0;i<total;i++)); do
+        y=$((y+1)); fg=247; text='○'
+        if (( i < page )); then fg=115; text='✓'
+        elif (( i == page )); then fg=153; text='●'; fi
+        ui_put "$y" 2 "$fg" "$text  ${short[route[i]]}"
+    done
+    for ((y=first; y<=last; y++)); do ui_put "$y" 21 239 '│'; done
+}
+
+# Display children directly after their parent without changing execution order.
+# An explicitly scoped child remains usable even if --only omits its parent.
+ui_page_rows() {
+    local i j owner
+    local -a members children
+    members=(); visible=(); parent=(); last_child=()
+    for ((i=0; i<item_count; i++)); do
+        [[ ${screen[i]} == "$b" ]] || continue
+        parent[i]=-1
+        # Git settings can use Apple's Git when requested on their own.
+        # Grouping them here must not force a new Homebrew dependency.
+        case "${id[i]}" in
+            git-identity|git-ignore) owner=git ;;
+            gh-login|python-*|plugin-*|prompt) owner=${requires[i]} ;;
+            *) owner='' ;;
+        esac
+        if [[ -n $owner ]]; then
+            for j in "${members[@]}"; do
+                [[ ${id[j]} == "$owner" ]] || continue
+                parent[i]=$j
+                # Show identity first, but keep the ignore file first at install time.
+                if [[ ${id[i]} == git-identity ]]; then children[j]="$i ${children[j]}"
+                else children[j]="${children[j]} $i"; fi
+                break
+            done
+        fi
+        members+=("$i")
+    done
+    for i in "${members[@]}"; do
+        (( parent[i] < 0 )) || continue
+        visible+=("$i")
+        for j in ${children[i]}; do
+            visible+=("$j")
+            last_child[i]=$j
+        done
+    done
+}
+
+# An off parent masks its children but retains their choices. Selecting a
+# specific child while off opts into just that child and the required tool.
+ui_toggle() {
+    local i=$1 p=${parent[$1]} j
+    if (( p >= 0 )) && (( !checks[p] )); then
+        checks[p]=1
+        for j in "${visible[@]}"; do
+            if (( parent[j] == p )); then checks[j]=0; fi
+        done
+    fi
+    checks[i]=$((1-checks[i]))
+}
+
+setup_category() {
+    local b=$1 number=$2 total=$3 next=$4 i j text key pos=0 offset=0 num=0 count
+    local x y h w code hint keys button selected panel bar status
+    local p branch indent ink displayed fold_key
+    local -a visible checks inspection parent last_child effective
+    local -a shown child_count child_selected
+    checks=(); inspection=(); effective=()
+    ui_page_rows
+    for i in "${visible[@]}"; do
+        checks[i]=${picked[i]}
+        p=${parent[i]}
+        if (( p >= 0 )); then
+            child_count[p]=$((child_count[p]+1))
+            # The default custom prompt implicitly selects the Starship CLI.
+            # Show both checks, but let setup_scan prune unneeded prerequisites.
+            if (( picked[i] )); then checks[p]=1
+            elif (( !picked[p] )); then checks[i]=${remembered[i]:-${initial[i]}}; fi
+        fi
+        code=0
+        setup_check_item "$i" || code=$?
+        inspection[i]=$code
+    done
+    count=${#visible[@]}
+    (( count )) || return 1
+    while :; do
+        ui_start 1 Customize
+        x=1; y=$first
+        if (( vw >= 101 && last-first >= 2*total )); then ui_rail; x=23; fi
+        w=$((vw-x+1)); panel=0
+        if (( w >= 67 )); then
+            panel=$((w-38))
+            if (( w >= 82 )); then panel=$((w-40)); fi
+            w=$((w-panel-2))
+        fi
+        # A folded branch only affects navigation. Selection, All and saving
+        # always operate on every item on the page.
+        num=0; shown=(); child_selected=()
+        for i in "${visible[@]}"; do
+            p=${parent[i]}
+            effective[i]=${checks[i]}
+            if (( p >= 0 )) && (( !checks[p] )); then effective[i]=0; fi
+            num=$((num+effective[i]))
+            if (( p >= 0 )) && (( folded[p] )); then
+                child_selected[p]=$((child_selected[p]+effective[i]))
+                continue
+            fi
+            shown+=("$i")
+        done
+        displayed=${#shown[@]}
+        ui_put "$y" "$((x+1))" 255 "${pages[b]}" 233 0 1
+        hint="$number / $total"
+        ui_put "$y" "$((x+w-${#hint}-1))" 153 "$hint" 233 0 1
+        bar=''
+        for ((j=0;j<total;j++)); do
+            if (( j < number )); then bar+='━'; else bar+='─'; fi
+        done
+        ui_put "$((y+1))" "$((x+1))" 248 "$num of $count selected"
+        ui_put "$((y+1))" "$((x+w-${#bar}-1))" 111 "$bar"
+        y=$((y+3)); h=$((last-y+1))
+        if (( panel )); then
+            ui_explanation "${shown[pos]}" "$((x+w+2))" "$first" "$panel" "$last" 0
+        elif (( h >= 9 )); then
+            h=$((h-6))
+            ui_explanation "${shown[pos]}" "$x" "$((last-4))" "$w" "$last" 0
+        fi
+        if (( offset > pos )); then offset=$pos; fi
+        if (( pos >= offset+h )); then offset=$((pos-h+1)); fi
+        if (( offset+h > displayed )); then offset=$((displayed-h)); fi
+        (( offset >= 0 )) || offset=0
+        for ((j=offset; j<displayed && j<offset+h; j++)); do
+            i=${shown[j]}
+            setup_option_label "${id[i]}" "${label[i]}"
+            branch=''; indent=0; ink=252; p=${parent[i]}
+            if (( p >= 0 )); then
+                branch='├─ '; indent=3
+                if (( last_child[p] == i )); then branch='╰─ '; fi
+                if (( !checks[p] )); then ink=245; fi
+                case "${id[i]}" in
+                    python-latest) text='Latest stable' ;;
+                    python-3*) text="3.${id[i]#python-3}" ;;
+                esac
+            elif [[ -n ${last_child[i]} ]]; then
+                case "${id[i]}" in
+                    uv) text='Python (uv)' ;;
+                    gh) text='GitHub CLI (gh)' ;;
+                esac
+                if (( folded[i] )); then
+                    text+="  ▸  ${child_selected[i]}/${child_count[i]}"
+                else
+                    text+='  ▾'
+                fi
+            fi
+            selected='○'; status=247
+            if (( effective[i] )); then selected='✓'; status=115; fi
+            if (( j == pos )); then
+                if (( indent )); then
+                    # Some terminal fonts have box drawing glyphs only in regular weight.
+                    ui_put "$y" "$x" 255 ' ›  ' 60 4 1
+                    ui_put "$y" "$((x+4))" 153 "$branch" 60
+                    ui_put "$y" "$((x+7))" 255 "$selected  $text" 60 "$((w-7))" 1
+                else
+                    ui_put "$y" "$x" 255 " ›  $selected  $text" 60 "$w" 1
+                fi
+            else
+                if (( indent )); then ui_put "$y" "$((x+4))" 244 "$branch"; fi
+                ui_put "$y" "$((x+4+indent))" "$status" "$selected"
+                ui_put "$y" "$((x+7+indent))" "$ink" "$text" 233 "$((w-7-indent))"
+            fi
+            y=$((y+1))
+        done
+        if (( displayed > h )); then
+            ui_put "$((first+1))" "$((x+w-11))" 248 "" 233 11
+            hint="↓ $((pos+1))/$displayed"
+            ui_put "$((first+1))" "$((x+w-${#hint}-1))" 111 "$hint"
+        fi
+        button='Next'
+        if [[ "$next" == Review ]]; then button='Review'; fi
+        keys='Esc Back    ↑↓ Move    Space Toggle    A All/none    I Details'
+        if (( vw < 81 )); then keys='Esc Back  ↑↓ Move  Space Toggle  A All/none  I Details'; fi
+        if (( vw < 71 )); then keys='Esc Back  Space Toggle  A All  I Details'; fi
+        if (( vw < 57 )); then keys='Esc Back  Space Toggle  I Info'; fi
+        if (( vw < 47 )); then keys='Esc  Space  I Info'; fi
+        # Tab on a child folds the whole branch and focuses its parent.
+        p=${shown[pos]}
+        if (( parent[p] >= 0 )); then p=${parent[p]}; fi
+        if [[ -n ${last_child[p]} ]]; then
+            if (( folded[p] )); then fold_key=Expand; else fold_key=Collapse; fi
+            if (( vw < 88 )); then
+                if (( folded[p] )); then fold_key=Open; else fold_key=Fold; fi
+            fi
+            keys="Esc Back  ↑↓ Move  Space Toggle  Tab $fold_key  A All/none  I Details"
+            if (( vw < 82 )); then keys="Esc Back  ↑↓ Move  Space Toggle  Tab $fold_key  A All  I Info"; fi
+            if (( vw < 74 )); then keys="Esc Back  Space Toggle  Tab $fold_key  I Info"; fi
+            if (( vw < 60 )); then keys="Esc  Space  Tab $fold_key  I Info"; fi
+            if (( vw < 45 )); then keys='Esc  Space  Tab  I'; fi
+        fi
+        ui_footer "$keys" "$button"
+        ui_show
+        case "$key" in
+            up|k) if (( pos > 0 )); then pos=$((pos-1)); fi ;;
+            down|j) if (( pos+1 < displayed )); then pos=$((pos+1)); fi ;;
+            pgup) pos=$((pos-h)); (( pos >= 0 )) || pos=0 ;;
+            pgdown) pos=$((pos+h)); (( pos < displayed )) || pos=$((displayed-1)) ;;
+            home|g) pos=0 ;;
+            end|G) pos=$((displayed-1)) ;;
+            tab)
+                if [[ -n ${last_child[p]} ]]; then
+                    while (( pos > 0 && shown[pos] != p )); do pos=$((pos-1)); done
+                    folded[p]=$((1-folded[p]))
+                fi ;;
+            space) ui_toggle "${shown[pos]}" ;;
+            a|A)
+                for i in "${visible[@]}"; do
+                    checks[i]=$((num<count))
+                    if (( num == count && parent[i] >= 0 )); then checks[i]=${initial[i]}; fi
+                done ;;
+            i|I|'?') ui_explanation "${shown[pos]}" 0 0 0 0 1 ;;
+            back|left) choice=back; return 0 ;;
+            enter|right)
+                for i in "${visible[@]}"; do
+                    picked[i]=${effective[i]}
+                    p=${parent[i]}
+                    if (( p >= 0 )); then
+                        remembered[i]=${checks[i]}
+                        if (( effective[i] && !initial[p] )); then picked[p]=0; fi
+                    fi
+                done
+                choice=next; return 0 ;;
+        esac
+    done
+}
+
+setup_details() {
+    local stage=$1 status
+    setup_leave_screen
+    if setup_preview "$stage" explain | setup_pager; then return 0; else status=$?; fi
+    (( status == 1 )) || setup_ui_error "$status"
+}
+
+# Show pending choices on their editable pages. Keep implicit dependencies
+# and protected or already satisfied items outside those lists.
+setup_review_data() {
+    local i r text b
+    local -a visible parent last_child
+    names=(); entries=()
+    for ((r=0; r<total; r++)); do
+        b=${route[r]}
+        names[r]=${pages[b]}
+        entries[r]=''
+        ui_page_rows
+        for i in "${visible[@]}"; do
+            [[ ${plan[i]} == new && ${picked[i]} == 1 ]] || continue
+            setup_option_label "${id[i]}" "${label[i]}"
+            entries[r]="${entries[r]:+${entries[r]}, }$text"
+        done
+        if [[ -z "${entries[r]}" && ${1:-} != summary ]]; then entries[r]='Nothing to set up'; fi
+    done
+    for ((i=0;i<item_count;i++)); do
+        case "${plan[i]}" in
+            new)
+                (( !picked[i] )) || continue
+                r=$total; names[r]='Required tools' ;;
+            present) r=$((total+2)); names[r]='Already present' ;;
+            keep) r=$((total+3)); names[r]='Left unchanged' ;;
+            manual) r=$((total+4)); names[r]='Reminders' ;;
+            *) continue ;;
+        esac
+        setup_option_label "${id[i]}" "${label[i]}"
+        entries[r]="${entries[r]:+${entries[r]}, }$text"
+    done
+    if (( need_clt || need_brew )); then
+        r=$((total+1)); names[r]='If missing'
+        entries[r]='Apple Command Line Tools'
+        if (( need_brew )); then entries[r]+=', Homebrew'; fi
+    fi
+}
+
+# Keep item names intact. On shorter screens focus a row to expand it.
+ui_wrap_items() {
+    local w=$1 lines=$2 entry line='' suffix i remaining
+    local -a parts
+    IFS=',' read -r -a parts <<< "$3"
+    wrapped=()
+    for ((i=0; i<${#parts[@]}; i++)); do
+        entry=${parts[i]# }
+        remaining=$((${#parts[@]}-i-1))
+        suffix=''
+        if (( remaining && lines == 1 )); then suffix=" +$remaining more"; fi
+        if [[ -n "$line" ]] && (( ${#line}+2+${#entry}+${#suffix} > w )); then
+            if (( lines == 1 )); then
+                line+=" +$((remaining+1)) more"
+                break
+            fi
+            wrapped+=("$line")
+            lines=$((lines-1)); line=''
+            i=$((i-1)); continue
+        fi
+        if (( ${#entry}+${#suffix} > w )); then
+            if (( ${#parts[@]} > 1 )); then line="${#parts[@]} items"; break; fi
+        fi
+        line="${line:+$line, }$entry"
+    done
+    wrapped+=("$line")
+}
+
+setup_review() {
+    local key heading tip button r y h w col j bg title_fg marker keys scroll=0 n extra i
+    local lines expanded
+    local -a names entries order wrapped
+    setup_review_data
+    order=("${!names[@]}")
+    n=${#order[@]}
+    if (( !selected_count )); then
+        heading='Nothing selected'; tip='Edit a page or finish without changes.'; button='Finish'
+    elif (( !ready )); then
+        heading='No changes needed'; tip='Finish to see any manual reminders.'; button='Finish'
+    else
+        heading='Review your setup'; tip='You will confirm before making any changes.'; button='Continue'
+    fi
+    if (( dry )); then
+        tip='Press Enter to print your plan and exit without changes.'
+        button='Show plan'
+    fi
+    while :; do
+        if (( focus_row >= n )); then focus_row=0; fi
+        ui_start 2 Review
+        y=$first; col=24
+        if (( vw < 66 )); then col=21; fi
+        ui_put "$y" 2 255 "$heading" 233 0 1
+        if (( vw >= 52 )); then
+            ui_put "$y" "$((vw-16))" 115 "$ready to set up"
+        fi
+        y=$((y+1))
+        if (( vw > ${#tip}+1 && last-y > n )); then ui_put "$y" 2 248 "$tip"; y=$((y+1)); fi
+        if (( last-y >= n )); then y=$((y+1)); fi
+        h=$((last-y+1)); w=$((vw-col))
+        if (( focus_row < scroll )); then scroll=$focus_row; fi
+        if (( focus_row >= scroll+h )); then scroll=$((focus_row-h+1)); fi
+        if (( scroll+h > n )); then scroll=$((n-h)); fi
+        (( scroll >= 0 )) || scroll=0
+        extra=$((h-n)); expanded=$((extra >= n))
+        for ((i=scroll; i<n && y<=last; i++)); do
+            r=${order[i]}; bg=233; title_fg=153; marker=' '
+            if (( r >= total )); then title_fg=248; fi
+            if (( i == focus_row )); then bg=60; title_fg=255; marker='›'; fi
+            ui_put "$y" 1 "$title_fg" " $marker ${names[r]}" "$bg" "$((col-1))" 1
+            lines=1
+            # Spend spare rows on item names, giving the focused page priority.
+            if (( extra > 0 && (expanded || i >= focus_row) )); then lines=$((extra+1)); fi
+            ui_wrap_items "$w" "$lines" "${entries[r]}"
+            for ((j=0; j<${#wrapped[@]}; j++)); do
+                if (( j > 0 )); then
+                    y=$((y+1)); extra=$((extra-1))
+                    ui_put "$y" 1 252 '' "$bg" "$((col-1))"
+                fi
+                ui_put "$y" "$col" 252 "${wrapped[j]}" "$bg" "$w"
+            done
+            y=$((y+1))
+        done
+        keys='Esc Back  ↑↓ Move  E Edit  I Full plan  Q Quit'
+        if (( focus_row >= total )); then keys='Esc Back  ↑↓ Move  I Full plan  Q Quit'; fi
+        if (( vw < 66 )); then keys='Esc Back  E Edit  I Plan  Q Quit'; fi
+        if (( vw < 50 )); then keys='Esc  E Edit  I Plan'; fi
+        if (( dry && vw < 50 )); then
+            ui_footer 'Esc  E Edit  I Info' 'Done'
+        else
+            ui_footer "$keys" "$button"
+        fi
+        ui_show
+        case "$key" in
+            enter) choice=continue; return 0 ;;
+            i|I|'?') setup_details -1 ;;
+            up|k) if (( focus_row > 0 )); then focus_row=$((focus_row-1)); fi ;;
+            down|j) if (( focus_row+1 < n )); then focus_row=$((focus_row+1)); fi ;;
+            e|E|space) if (( focus_row < total )); then choice=edit; return 0; else setup_details -1; fi ;;
+            back|left) choice=back; return 0 ;;
+            q|Q) choice=quit; return 0 ;;
+        esac
+    done
+}
+
+setup_route() {
+    local bucket i
+    local -a included
+    pages=('Developer tools' 'Python & Node.js' 'Terminal & shell' 'Everyday & work' 'AI & utilities' 'Media & design' 'macOS settings')
+    route=(); screen=(); included=()
+    for ((i=0;i<item_count;i++)); do
+        screen[i]=-1
+        if [[ -n "$only" ]] && (( !initial[i] )); then continue; fi
+        setup_page_for "$i" || return 1
+        screen[i]=$bucket; included[bucket]=1
+    done
+    route=("${!included[@]}"); total=${#route[@]}
+    (( total > 0 ))
+}
+
+# Print the same decisions as Review, with every item visible in scrollback.
+# Never rescan the Mac or run an action to generate the report.
+setup_dry_summary() {
+    local total r row_name line others=0 w=$((cols-24))
+    local -a route pages screen names entries wrapped
+    setup_route || return 1
+    setup_review_data summary
+    (( w <= 96 )) || w=96
+    if (( cols < 64 )); then w=$((cols-6)); fi
+    printf '\n  %sDry run%s  ·  %d selected\n\n' "$bold" "$plain" "$selected_count"
+    if (( ready )); then
+        printf '  %sWould set up  ·  %d%s\n' "$accent" "$ready" "$plain"
+    elif (( selected_count )); then
+        printf '  Nothing to set up.\n'
+    else
+        printf '  Nothing selected.\n'
+    fi
+    for r in "${!names[@]}"; do
+        [[ -n "${entries[r]}" ]] || continue
+        if (( r > total+1 && !others )); then
+            printf '\n'
+            others=1
+        fi
+        row_name=${names[r]}
+        # Keep the proposed changes in view even on a nearly configured Mac.
+        # Review and I still list every package already present.
+        if (( r == total+2 && present > 5 )); then
+            wrapped=("$present items skipped")
+        else
+            ui_wrap_items "$w" "$((item_count+1))" "${entries[r]}"
+        fi
+        if (( cols < 64 )); then
+            printf '  %s%s%s\n' "$bold" "$row_name" "$plain"
+            printf '    %s\n' "${wrapped[@]}"
+        else
+            for line in "${wrapped[@]}"; do
+                printf '    %s%-18s%s%s\n' "$bold" "$row_name" "$plain" "$line"
+                row_name=''
+            done
+        fi
+    done
+    printf '\n  No changes made.\n'
+}
+
+setup_plan() {
+    local page=-1 total=0 next editing=0 focus_row=0
+    local -a route pages short screen folded
+    short=('Development' 'Runtimes' 'Terminal' 'Everyday & work' 'AI & utilities' 'Media & design' 'macOS')
+    setup_route || return 1
+    if (( resume_review )); then page=$total; fi
+    while :; do
+        if (( page < 0 )); then
+            setup_welcome "$total"
+            [[ "$choice" == start ]] || return 2
+            page=0
+        elif (( page < total )); then
+            next=Review
+            if (( !editing && page+1 < total )); then next=${pages[route[page+1]]}; fi
+            setup_category "${route[page]}" "$((page+1))" "$total" "$next" || return 1
+            if (( editing )); then
+                page=$total; editing=0
+            elif [[ "$choice" == back ]]; then
+                page=$((page-1))
+            else
+                page=$((page+1))
+            fi
+        else
+            setup_resolve || return 1
+            setup_scan
+            setup_review
+            case "$choice" in
+                continue) ui_restore; return 0 ;;
+                back) page=$((total-1)) ;;
+                quit) return 2 ;;
+                edit) page=$focus_row; editing=1 ;;
+            esac
+        fi
+    done
 }
 
 setup_preferences_catalog() {
@@ -741,12 +1658,42 @@ setup_main() {
     if [[ -n "$only" ]]; then setup_only "$only" || return 2; fi
     initial=("${picked[@]}")
     setup_resolve || return 1
-    if (( dry )); then
-        setup_scan
-        setup_preview
-        printf '  Dry run. No downloads or changes.\n'
-        return 0
+    # A piped script still has a controlling terminal. A redirected dry run
+    # must stay noninteractive so a report can be saved or used in checks.
+    if [[ ${TERM:-dumb} == dumb || ( $dry == 1 && ! -t 1 ) ]] || ! { exec 3<>/dev/tty; } 2>/dev/null; then
+        if (( dry )); then
+            setup_scan
+            setup_preview
+            printf '  Dry run. No downloads or changes.\n'
+            return 0
+        fi
+        printf 'Open a terminal with cursor support, or use --dry-run.\n' >&2
+        return 2
     fi
+    exec 0<&3 1>&3 2>&3 3>&-
+    if [[ -z "${NO_COLOR:-}" ]]; then
+        bold=$'\033[1m'; plain=$'\033[0m'; muted=$'\033[90m'; accent=$'\033[36m'; warn=$'\033[33m'
+    fi
+    local frame='' vw vh vx vy top foot first last saved_tty='' in_screen=0
+    setup_dimensions
+    trap setup_leave_screen EXIT
+    trap 'setup_ui_error 130' INT TSTP
+    trap 'exit 143' TERM HUP
+    cd "$HOME" || return 1
+    while :; do
+        status=0
+        setup_plan || status=$?
+        if (( status != 0 )); then
+            setup_leave_screen
+            if (( status == 2 )); then printf 'Cancelled. No changes applied.\n'; return 0; fi
+            return "$status"
+        fi
+        if (( dry )); then
+            setup_leave_screen
+            setup_dry_summary
+            return $?
+        fi
+    done
 }
 
 setup_catalog() {
