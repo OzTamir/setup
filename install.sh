@@ -1471,9 +1471,13 @@ setup_create() {
     rm -f -- "$tmp"
 }
 
+setup_has_hook() {
+    [[ -f "$1" && ! -L "$1" ]] && grep -Fqx -- "$2" "$1" 2>/dev/null
+}
+
 setup_hook() {
     local dest=$1 line=$2
-    if [[ -f "$dest" && ! -L "$dest" ]] && grep -Fqx -- "$line" "$dest"; then return 0; fi
+    if setup_has_hook "$dest" "$line"; then return 0; fi
     if [[ -e "$dest" || -L "$dest" ]]; then
         setup_remind "Add to ~/${dest##*/} if needed  ·  $line"
         return 0
@@ -2011,7 +2015,7 @@ setup_finish() {
     done
     if [[ -f "$HOME/.config/mac-setup/init.zsh" ]]; then
         local hook='[[ -r "$HOME/.config/mac-setup/init.zsh" ]] && source "$HOME/.config/mac-setup/init.zsh"'
-        if [[ ! -f "$HOME/.zshrc" || -L "$HOME/.zshrc" ]] || ! grep -Fqx -- "$hook" "$HOME/.zshrc"; then
+        if ! setup_has_hook "$HOME/.zshrc" "$hook"; then
             setup_remind "Add to ~/.zshrc if needed  ·  $hook"
         fi
     fi
@@ -2366,7 +2370,7 @@ setup_python() {
     fi
     # uv may have been present before setup, so no profile hook was created.
     if [[ ":${login_path:-}:" != *":$HOME/.local/bin:"* ]] &&
-        ! grep -Fqx -- "$line" "$HOME/.zprofile" 2>/dev/null; then
+        ! setup_has_hook "$HOME/.zprofile" "$line"; then
         setup_remind "Add to ~/.zprofile if needed  ·  $line"
     fi
     touch "$scratch/python-$resolved"

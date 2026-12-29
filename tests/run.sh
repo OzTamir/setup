@@ -246,6 +246,19 @@ pass 'mocked default installation twice, shell wiring and stable Python resoluti
 pass 'deferred App Store installs and profile follow-ups'
 
 (
+    todo=()
+    HOME="$tmp/linked-profile"; mkdir "$HOME"
+    line='export PATH="$HOME/.local/bin:$PATH"'
+    printf '%s\n' "$line" > "$HOME/managed"
+    ln -s managed "$HOME/.zprofile"
+    setup_has_hook "$HOME/managed" "$line"
+    expect_status 1 setup_has_hook "$HOME/.zprofile" "$line"
+    setup_hook "$HOME/.zprofile" "$line"
+    [[ ${#todo[@]} == 1 && -L "$HOME/.zprofile" && $(cat "$HOME/managed") == "$line" ]]
+)
+pass 'check hooks only in regular, unlinked shell profiles'
+
+(
     printf '%s\n' cpython-3.12.9-macos-aarch64-none > "$scratch/versions"
     HOME="$tmp/existing-uv"; todo=(); login_path=/usr/bin:/bin
     mkdir -p "$HOME/.local/bin"
