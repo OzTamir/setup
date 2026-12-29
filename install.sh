@@ -102,6 +102,56 @@ setup_resolve() {
     done
 }
 
+# Called after preflight, tty setup and installation of the scratch cleanup trap.
+setup_bootstrap_gum() {
+    # Gum 2.0.2 ignores Space in choose (charmbracelet/gum#1143).
+    local version=0.17.0
+    local expected=e2a4b8596efa05821d8c58d0c1afbcd7ad1699ba69c689cc3ff23a4a99c8b237
+    local name="gum_${version}_Darwin_arm64" url tmp archive digest answer
+    gum_bin=''
+    if [[ $(/usr/bin/uname -sm) != 'Darwin arm64' ]]; then
+        printf 'The setup menu requires a native Apple Silicon terminal.\n' >&2
+        return 1
+    fi
+    if [[ ${1:-} == --offline && -z ${MAC_SETUP_GUM_ARCHIVE:-} ]]; then
+        printf 'Set MAC_SETUP_GUM_ARCHIVE to the local %s.tar.gz archive.\n' "$name" >&2
+        return 1
+    fi
+    [[ -n ${scratch:-} && -d $scratch ]] || return 1
+    tmp=$(/usr/bin/mktemp -d "$scratch/menu.XXXXXXXX") || return 1
+    archive="$tmp/menu.tar.gz"
+    url="https://github.com/charmbracelet/gum/releases/download/v$version/$name.tar.gz"
+    while :; do
+        if [[ ${MAC_SETUP_GUM_ARCHIVE+x} ]]; then
+            # Verify and extract the same private copy, even if the original changes.
+            if [[ ! -f $MAC_SETUP_GUM_ARCHIVE ]] || ! /bin/cat < "$MAC_SETUP_GUM_ARCHIVE" > "$archive"; then
+                printf 'Check that MAC_SETUP_GUM_ARCHIVE points to a readable %s.tar.gz file.\n' "$name" >&2
+                return 1
+            fi
+        else
+            printf 'Downloading Gum %s for this session…\n' "$version" >&2
+            if ! /usr/bin/curl -q -fsSL --proto '=https' --proto-redir '=https' \
+                --connect-timeout 12 --max-time 90 -o "$archive" "$url"; then
+                printf 'Check your connection to GitHub. [r] Retry or [Enter] cancel > ' >&2
+                IFS= read -r answer || return 1
+                case "$answer" in r|R|retry) continue ;; *) return 1 ;; esac
+            fi
+        fi
+        digest=$(/usr/bin/openssl dgst -sha256 < "$archive") || return 1
+        if [[ ${digest##* } != "$expected" ]]; then
+            printf 'Gum checksum mismatch. Discard this download and verify the release before trying again.\n' >&2
+            return 1
+        fi
+        break
+    done
+    if ! /usr/bin/tar -xOzf "$archive" "$name/gum" > "$tmp/gum" ||
+        ! /bin/chmod 700 "$tmp/gum" || ! "$tmp/gum" --version >/dev/null; then
+        printf 'Cannot start Gum. Check free space and choose a TMPDIR that allows executables.\n' >&2
+        return 1
+    fi
+    gum_bin="$tmp/gum"
+}
+
 # Read-only probes. 0 = missing, 10 = present, 11 = conflicting or incomplete.
 # Never launch a discovered binary. In particular /usr/bin/git can be a CLT stub.
 setup_check_app() {
@@ -626,6 +676,21 @@ setup_ui_error() {
         printf 'The menu closed unexpectedly (exit %s). Stopping safely.\n' "$code" >&2
     fi
     exit "$code"
+}
+
+# Keep interactive system prompts and retry dialogs on the real terminal.
+setup_options() {
+    local height=$1 code
+    shift
+    if choice=$("$gum_bin" choose --no-show-help --height="$height" --padding='0 2' \
+        --header='↑↓ Move    Enter Select    Esc Cancel' --header.foreground=248 \
+        --cursor='›  ' --cursor.foreground=111 --selected.foreground=111 \
+        --label-delimiter='|' "$@"); then
+        if [[ -z "$choice" ]]; then setup_ui_error 2; fi
+    else
+        code=$?
+        if (( code == 1 )); then choice=back; else setup_ui_error "$code"; fi
+    fi
 }
 
 # Short names keep each checkbox on one line, even in a narrow Terminal window.
@@ -1299,6 +1364,121 @@ setup_plan() {
     done
 }
 
+setup_fetch_brew() {
+    local revision=1df8e3f87f3a84ebc3ec2ebde1e17fcd44909b68
+    local digest=1a3e980f037257256f665a6dd3a67091d6f760e62459ea73c1bbd2e454c6530b
+    local file="$scratch/homebrew.sh" result
+    /usr/bin/curl -q -fsSL --proto '=https' --retry 2 --connect-timeout 15 \
+        "https://raw.githubusercontent.com/Homebrew/install/$revision/install.sh" -o "$file" || return 1
+    result=$(/usr/bin/openssl dgst -sha256 "$file") || return 1
+    if [[ "${result##* }" != "$digest" ]]; then
+        printf 'Homebrew installer checksum mismatch. Stopping.\n' >&2
+        return 1
+    fi
+    # Upstream handles sudo and the Command Line Tools dialog on fresh Macs.
+    (unset NONINTERACTIVE CI; /bin/bash "$file")
+}
+
+setup_tools_ready() {
+    /usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/xcrun --find git >/dev/null 2>&1
+}
+
+setup_requirements() {
+    if (( need_brew )); then
+        if [[ ! -x "$brew_bin" ]]; then
+            if [[ -e "$brew_bin" || -L "$brew_bin" || -L /opt/homebrew ]]; then
+                printf 'An existing Homebrew path needs manual review.\n' >&2
+                return 1
+            fi
+            printf '\nInstalling Homebrew. Follow the prompts from Homebrew and Apple.\n'
+            setup_fetch_brew && [[ -x "$brew_bin" ]] || return 1
+        fi
+        export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+        setup_profile 'eval "$(/opt/homebrew/bin/brew shellenv zsh)"' || return 1
+        "$brew_bin" --version || return 1
+    fi
+    if (( need_clt )) && ! setup_tools_ready; then
+        /usr/bin/xcode-select --install || printf 'Check System Settings > General > Software Update.\n'
+        setup_dimensions
+        setup_options 2 'Recheck Apple Command Line Tools|check' 'Stop|stop'
+        [[ "$choice" == check ]] || return 1
+        if ! setup_tools_ready; then
+            printf 'Developer tools are unavailable. Finish installing them and rerun setup.\n' >&2
+            return 1
+        fi
+    fi
+    export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin:/usr/local/bin:$HOME/.cargo/bin:$HOME/bin"
+}
+
+setup_remind() {
+    local note
+    for note in "${todo[@]}"; do
+        if [[ "$note" == "$1" ]]; then return 0; fi
+    done
+    todo[${#todo[@]}]=$1
+}
+
+# Only publish complete, newly created files. A hard link cannot replace an existing name.
+setup_create() {
+    local dest=$1 mode=${2:-644} tmp
+    setup_safe_parent "$dest" || return 11
+    mkdir -p "${dest%/*}" || return 1
+    tmp=$(mktemp "${dest%/*}/.mac-setup.XXXXXXXX") || return 1
+    if ! cat > "$tmp" || ! chmod "$mode" "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        if [[ ! -L "$dest" && -f "$dest" ]] && cmp -s "$tmp" "$dest"; then
+            rm -f -- "$tmp"
+            return 0
+        fi
+        rm -f -- "$tmp"
+        printf '  Keeping existing %s.\n' "$dest" >&2
+        return 11
+    fi
+    if ! ln -h "$tmp" "$dest"; then rm -f -- "$tmp"; return 1; fi
+    rm -f -- "$tmp"
+}
+
+setup_hook() {
+    local dest=$1 line=$2
+    if [[ -f "$dest" && ! -L "$dest" ]] && grep -Fqx -- "$line" "$dest"; then return 0; fi
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        setup_remind "Add to ~/${dest##*/} if needed  ·  $line"
+        return 0
+    fi
+    setup_create "$dest" <<< "$line"
+}
+
+setup_profile() {
+    local dest="$HOME/.zprofile" brew_line='eval "$(/opt/homebrew/bin/brew shellenv zsh)"'
+    local local_line='export PATH="$HOME/.local/bin:$PATH"'
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        setup_hook "$dest" "$1"
+    else
+        printf '%s\n%s\n' "$brew_line" "$local_line" | setup_create "$dest"
+    fi
+}
+
+setup_brew_package() {
+    local token=$1 type=$2 bundle=$3
+    setup_check_package "$token" "$type" "$bundle" || return $?
+    if "$brew_bin" list "--$type" "$token" >/dev/null 2>&1; then
+        printf '  Already installed via Homebrew.\n'
+        return 0
+    fi
+    # Casks may request administrator access. Leave their terminal attached.
+    if [[ "$type" == formula && -n "${gum_bin:-}" ]]; then
+        HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+            "$gum_bin" spin --show-error --spinner dot --spinner.foreground 6 \
+            --title "Installing $token" -- "$brew_bin" install --formula "$token"
+    else
+        HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+            "$brew_bin" install "--$type" "$token"
+    fi
+}
+
 setup_preferences_catalog() {
     setup_group desktop 'macOS preferences'
     setup_item pref-dark task 1 'Use Dark appearance'
@@ -1629,6 +1809,32 @@ setup_apply_preference() {
     setup_preference_task apply "$1"
 }
 
+setup_input() {
+    local status
+    if reply=$("$gum_bin" input --no-show-help --header="$1" --placeholder="$2" \
+        --header.foreground=153 --placeholder.foreground=248 --cursor.foreground=111 \
+        --prompt.foreground=111 --prompt='› ' --padding="0 0 0 ${input_indent:-2}" --char-limit=200); then
+        return 0
+    else
+        status=$?
+        if (( status == 1 )); then reply=''; return 1; fi
+        setup_ui_error "$status"
+    fi
+}
+
+setup_preflight() {
+    local version
+    if [[ $(uname -s) != Darwin || $EUID == 0 || ! -d "$HOME" || "$HOME" == / ]]; then
+        printf 'Run this from Terminal as a signed-in macOS user, without sudo.\n' >&2
+        return 1
+    fi
+    version=$(sw_vers -productVersion) || return 1
+    if [[ $(uname -m) != arm64 || ${version%%.*} -lt 15 ]]; then
+        printf 'Use a native Apple Silicon terminal on macOS 15 or later. Check Rosetta settings.\n' >&2
+        return 1
+    fi
+}
+
 setup_main() {
     local dry=0 resume_review=0 only='' status reply choice bold='' plain='' accent='' muted='' warn=''
     local item_count=0 group_count=0 need_clt need_brew selected_count ready present preserved manual
@@ -1787,6 +1993,29 @@ setup_catalog() {
     setup_preferences_catalog
     setup_group accounts 'GitHub sign-in'
     setup_item gh-login task 1 'Offer GitHub browser login with gh' '' gh
+}
+
+setup_local_bin() {
+    setup_profile 'export PATH="$HOME/.local/bin:$PATH"'
+}
+
+setup_store() {
+    local bundle=$1 number=$2 reply
+    if [[ -d "/Applications/$bundle" || -d "$HOME/Applications/$bundle" ]]; then
+        printf '  Already installed.\n'
+        return 0
+    fi
+    printf '  Sign in to the App Store to get %s.\n' "$bundle"
+    setup_dimensions
+    setup_options 2 'Do this later|later' 'Get from the App Store|get'
+    if [[ "$choice" != get ]]; then
+        deferred=1
+        setup_remind "Get $bundle later at https://apps.apple.com/app/id$number"
+        return 0
+    fi
+    if mas get "$number"; then return 0; fi
+    setup_remind "Check App Store sign-in or install $bundle at https://apps.apple.com/app/id$number"
+    return 1
 }
 
 # Keep this as the final, complete command. A truncated pipe cannot start setup.

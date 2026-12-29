@@ -35,6 +35,8 @@ brew_bin="$tmp/prefix/bin/brew"
 unset GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
 stages=(Dev Shell Apps Creative System)
 setup_dimensions() { rows=24; cols=80; }
+setup_options() { choice=get; }
+setup_input() { reply=''; }
 expect_status() {
     local want=$1 got=0; shift
     "$@" || got=$?
@@ -47,6 +49,23 @@ for ((t=0; t<item_count; t++)); do picked[t]=1; done
 setup_resolve
 [[ $selected_count -eq $item_count ]]
 pass 'all dependencies are defined and ordered'
+
+todo=()
+printf 'keep me\n' > "$HOME/.zshrc"
+setup_hook "$HOME/.zshrc" 'extra setup'
+setup_hook "$HOME/.zshrc" 'extra setup'
+[[ $(cat "$HOME/.zshrc") == 'keep me' && ${#todo[@]} == 1 ]]
+ln -s "$HOME/.zshrc" "$HOME/.zprofile"
+setup_hook "$HOME/.zprofile" 'bad line'
+[[ $(cat "$HOME/.zshrc") == 'keep me' ]]
+ln -s "$tmp" "$HOME/linked"
+expect_status 11 setup_create "$HOME/linked/unsafe" <<< 'avoid'
+[[ ! -e "$tmp/unsafe" ]]
+setup_create "$HOME/.config/test-file" <<< 'original'
+setup_create "$HOME/.config/test-file" <<< 'original'
+if setup_create "$HOME/.config/test-file" <<< 'other' 2>/dev/null; then fail 'overwrote a file'; fi
+[[ $(cat "$HOME/.config/test-file") == original ]]
+pass 'existing files, symlinks, linked directories and conflicting templates'
 
 (
     setup_probe_preference() { return 0; }
@@ -68,11 +87,60 @@ pass 'all dependencies are defined and ordered'
 )
 pass 'preferences and error handling with mocked defaults'
 
+(
+    brew_bin="$tmp/mock/bin/brew"; mkdir -p "$tmp/mock/bin"
+    cat > "$brew_bin" <<'FAKE'
+#!/bin/bash
+echo "$*" >> "$HOME/brew-log"
+case "$1" in list) [[ $3 == present ]] ;; install) exit 0 ;; *) exit 1 ;; esac
+FAKE
+    chmod +x "$brew_bin"
+    mkdir -p "$HOME/Applications/Example.app"
+    setup_brew_package present formula ''
+    expect_status 11 setup_check_package example cask Example.app
+    mkdir -p "$HOME/Applications/Example.app/Contents/MacOS"
+    touch "$HOME/Applications/Example.app/Contents/Info.plist"
+    cp "$brew_bin" "$HOME/Applications/Example.app/Contents/MacOS/Fake"
+    expect_status 10 setup_brew_package example cask Example.app
+    mkdir -p "$tmp/mock/Cellar/fixture/1.0"
+    touch "$tmp/mock/Cellar/fixture/1.0/INSTALL_RECEIPT.json"
+    expect_status 10 setup_check_package fixture formula ''
+    ln -s /absent "$HOME/Applications/Dangling.app"
+    expect_status 11 setup_check_app Dangling.app
+    setup_brew_package missing cask Missing.app
+    [[ $(cat "$HOME/brew-log") == $'list --formula present\nlist --cask missing\ninstall --cask missing' ]]
+)
+pass 'existing formula, standalone app and missing cask'
+
+(
+    todo=()
+    deferred=0
+    setup_options() { choice=later; }
+    mas() { fail 'mas called after deferral'; }
+    setup_store MissingFixture.app 12345
+    [[ $deferred == 1 && ${todo[0]} == *id12345 ]]
+    setup_profile 'test link' 2>/dev/null
+    setup_profile 'test link' 2>/dev/null
+    [[ ${#todo[@]} == 2 ]]
+    [[ $(cat "$HOME/.zshrc") != *'test link'* ]]
+)
+pass 'deferred App Store installs and profile follow-ups'
+
 # Check the script stays inert if the final compound command is truncated.
 sed '$d' install.sh > "$tmp/incomplete"
 if /bin/bash "$tmp/incomplete" --dry-run > "$tmp/cut" 2>/dev/null; then fail 'missing guard'; fi
 [[ ! -s "$tmp/cut" ]]
 pass 'interrupted stream'
+
+(
+    # Offline bootstrap test with a corrupt archive. Never execute the payload.
+    printf 'invalid content\n' > "$tmp/invalid.tar.gz"
+    export MAC_SETUP_GUM_ARCHIVE="$tmp/invalid.tar.gz"
+    expect_status 1 setup_bootstrap_gum --offline 2>"$tmp/verification"
+    grep -q 'checksum mismatch' "$tmp/verification"
+    [[ -z "$gum_bin" ]]
+)
+pass 'refused a corrupt Gum archive'
 
 (
     # Drive the actual welcome, checklist and review handlers without a TTY.
