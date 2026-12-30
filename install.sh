@@ -185,7 +185,7 @@ setup_check_package() {
                 links=(cursor grok-build) ;;
             sublime-text) links=(subl) ;;
             visual-studio-code) links=(code code-tunnel) ;;
-            vlc) links=(vlc) ;;
+            vlc|openscreen) links=("$token") ;;
             rex-app) links=(rex) ;;
             openlogi) links=(openlogi) ;;
             obsidian) links=(obsidian) ;;
@@ -1673,6 +1673,8 @@ setup_explain() {
             note='Includes code and code-tunnel. Choose extensions and sync settings in the app.' ;;
         vlc) about='Play local audio and video files or open a network stream.'
             note='Includes the vlc command. File associations are left to you.' ;;
+        openscreen) about='Record your screen and edit videos with zooms and captions.'
+            note='Includes the openscreen command. Review recording permissions on first launch.' ;;
         nvm) about='Switch Node.js versions and start with the current LTS release.'
             action='Fetch a pinned copy of nvm-sh/nvm in a temporary folder.
 nvm install --lts
@@ -2288,6 +2290,7 @@ setup_catalog() {
 
     setup_group media 'Media and design'
     setup_item vlc cask 1 'VLC' 'VLC.app'
+    setup_item openscreen cask 1 'OpenScreen' 'Openscreen.app'
     setup_item ffmpeg formula 1 'FFmpeg'
     setup_item imagemagick formula 1 'ImageMagick'
     setup_item yt-dlp formula 1 'yt-dlp'

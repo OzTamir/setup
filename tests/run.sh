@@ -563,6 +563,7 @@ pass 'explanations for every item, command parity, privacy and unknown IDs'
             sublime-text) fixture_app='Sublime Text.app' ;;
             visual-studio-code) fixture_app='Visual Studio Code.app' ;;
             vlc) fixture_app=VLC.app ;;
+            openscreen) fixture_app=Openscreen.app ;;
             *) continue ;;
         esac
         [[ ${kind[i]} == cask && ${picked[i]} == 1 && ${app[i]} == "$fixture_app" ]] ||
@@ -577,7 +578,7 @@ pass 'explanations for every item, command parity, privacy and unknown IDs'
         expect_status 10 setup_brew_package "${id[i]}" cask "$fixture_app"
         checked=$((checked+1))
     done
-    [[ $checked == 4 ]] || fail 'missing editor or VLC cask'
+    [[ $checked == 5 ]] || fail 'missing editor, VLC or OpenScreen cask'
     setup_only cursor
     setup_resolve
     [[ $selected_count == 1 && ${picked[grok_index]} == 1 ]] || fail 'cursor selector alias'
@@ -589,12 +590,13 @@ pass 'explanations for every item, command parity, privacy and unknown IDs'
     legacy_status=0
     brew_bin="$tmp/link-check/bin/brew"
     mkdir -p "$tmp/link-check/bin"
-    for link in cursor grok-build subl code code-tunnel vlc obsidian betterdisplaycli blender; do
+    for link in cursor grok-build subl code code-tunnel vlc openscreen obsidian betterdisplaycli blender; do
         case "$link" in
             cursor|grok-build) cask=grok-build-app; fixture_app='Grok Build.app' ;;
             subl) cask=sublime-text; fixture_app='Sublime Text.app' ;;
             code|code-tunnel) cask=visual-studio-code; fixture_app='Visual Studio Code.app' ;;
             vlc) cask=vlc; fixture_app=VLC.app ;;
+            openscreen) cask=openscreen; fixture_app=Openscreen.app ;;
             obsidian) cask=obsidian; fixture_app=Obsidian.app ;;
             betterdisplaycli) cask=betterdisplay; fixture_app=BetterDisplay.app ;;
             blender) cask=blender; fixture_app=Blender.app ;;

@@ -247,7 +247,7 @@ for {set n 2} {$n <= 7} {incr n} {
     enter
 }
 check "Review your setup"
-check "66 to set up"
+check "67 to set up"
 check "Git, Ask for Git name and email"
 check "1Password, Google Chrome"
 check "Required tools"
@@ -264,7 +264,7 @@ check "Space Toggle"
 key " "
 check "7 of 10 selected"
 enter
-check "63 to set up"
+check "64 to set up"
 check "GitHub CLI, Sign in to GitHub"
 check "Full plan"
 key "\003"
@@ -502,7 +502,7 @@ check "Cancelled"
 completed
 puts stderr "ok  nested Python and GitHub options, branch toggling, saved edits and independently selected children"
 
-isolated --only cursor,sublime-text,vscode,vlc
+isolated --only cursor,sublime-text,vscode,vlc,openscreen
 begin
 category 1 2
 check "brew install --cask grok-build-app"
@@ -512,13 +512,19 @@ check "Visual Studio Code"
 enter
 category 2 2
 check "brew install --cask vlc"
+down
+check "brew install --cask openscreen"
+key " "
+check "1 of 2 selected"
+key " "
+check "2 of 2 selected"
 enter
-check "4 to set up"
+check "5 to set up"
 check "Full plan"
 key "q"
 check "Cancelled"
 completed
-puts stderr "ok  editor aliases and media player on two pages"
+puts stderr "ok  editor aliases, VLC and independently selectable OpenScreen"
 
 # The narrowest layout must still offer the complete detail viewer.
 set stty_init "rows 14 columns 40"
