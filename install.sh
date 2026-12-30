@@ -46,6 +46,7 @@ Mac setup  ·  Apple Silicon, macOS 15 or later
   /bin/bash install.sh --explain ID       Explain a command or setting
   /bin/bash install.sh --only ID,ID       Review only these groups or items
   /bin/bash install.sh --only ID --dry-run
+  /bin/bash install.sh --restore-dock ID   Review a local Dock backup
 
 With redirected output, --dry-run prints the initial plan without prompting.
 The installer always asks before applying a selection. Run as yourself.
@@ -259,6 +260,7 @@ setup_check_item() {
         manual) return 12 ;;
     esac
     case "$key" in
+        dock) setup_check_dock; return $? ;;
         pref-*) setup_check_preference "$key"; return $? ;;
         xcode)
             setup_check_app "${app[i]}" || return $?
@@ -331,7 +333,7 @@ setup_check_item() {
 setup_scan() {
     local i j status dep protected=' '
     local -a needed
-    ready=0; present=0; preserved=0; manual=0
+    ready=0; present=0; preserved=0; manual=0; dock_summary=''
     for ((i=0; i<item_count; i++)); do
         plan[i]=off
         (( active[i] )) || continue
@@ -385,6 +387,9 @@ setup_needs() {
 
 setup_keep_reason() {
     case "$1" in
+        dock)
+            reason='Dock is managed, unreadable or changed during review'
+            if [[ -n "${dock_restore:-}" ]]; then reason='check the Dock backup ID and permissions'; fi ;;
         pref-*) reason='preference already set or unreadable' ;;
         git-*) reason='existing Git configuration' ;;
         gh-login) reason='existing GitHub CLI configuration or environment' ;;
@@ -423,6 +428,10 @@ setup_preview() {
             suffix="  (App Store requires macOS $xcode_min_os or later)"
         fi
         printf '    %-10s  %s%s\n' "$info" "${label[i]}" "$suffix"
+        if [[ ${id[i]} == dock && -n "$dock_summary" ]]; then
+            printf '      %s\n' "$dock_summary"
+            if [[ ${plan[i]} == new ]]; then printf '      Replacing pins requires separate approval.\n'; fi
+        fi
         if [[ ${2:-} == explain && ${plan[i]} == new ]]; then
             setup_explain "$i" || return 1
             printf '      %s\n' "$about"
@@ -1354,6 +1363,11 @@ setup_dry_summary() {
             done
         fi
     done
+    if [[ -n "${dock_summary:-}" ]]; then
+        ui_wrap "$((cols-6))" "$dock_summary"
+        printf '\n  Dock layout\n'
+        printf '    %s\n' "${wrapped[@]}"
+    fi
     printf '\n  No changes made.\n'
 }
 
@@ -1550,11 +1564,214 @@ setup_checkout() {
         [[ ! -e "$dest" && ! -L "$dest" ]] && mv -n "$temp" "$dest" && [[ ! -e "$temp" ]]
 }
 
+# Only read and replace the two pin arrays. Keep bookmarks as native plist data
+# in the local backup, and build fresh file URLs on the destination Mac.
+setup_dock_js() {
+    cat <<'JXA'
+ObjC.import("Foundation")
+ObjC.import("CoreFoundation")
+
+const user = $.kCFPreferencesCurrentUser
+const host = $.kCFPreferencesAnyHost
+const keys = ["persistent-apps", "persistent-others"]
+const stack = { arrangement: 1, displayas: 1, showas: 2 } // Name, folder, grid.
+
+function readPins(domain) {
+    const prefs = $.NSUserDefaults.standardUserDefaults.persistentDomainForName(domain)
+    if (keys.some(k => $.CFPreferencesAppValueIsForced($(k), domain)) ||
+        ["contents-immutable", "static-only"].some(k =>
+            $.CFPreferencesAppValueIsForced($(k), domain) || ObjC.unwrap(prefs.objectForKey(k))) ||
+        ["static-apps", "static-others"].some(k =>
+            $.CFPreferencesAppValueIsForced($(k), domain) || Number(prefs.objectForKey(k).count) > 0)) {
+        throw Error("Dock layout is managed")
+    }
+    return ObjC.castRefToObject($.CFPreferencesCopyMultiple($(keys), domain, user, host))
+}
+
+function validate(pins) {
+    if (Number(pins.count) !== 2) throw Error("Expected only the two Dock pin lists")
+    for (const k of keys) {
+        const list = pins.objectForKey(k)
+        if (!list.isKindOfClass($.NSArray)) throw Error("Missing Dock pin list")
+        for (let i = 0; i < Number(list.count); ++i) {
+            const item = list.objectAtIndex(i)
+            if (!item.isKindOfClass($.NSDictionary) || !item.objectForKey("tile-type").isKindOfClass($.NSString)) {
+                throw Error("Invalid Dock tile")
+            }
+        }
+    }
+    return pins
+}
+
+function savePins(domain, pins) {
+    $.CFPreferencesSetMultiple(validate(pins), null, domain, user, host)
+    if (!$.CFPreferencesSynchronize(domain, user, host) || !readPins(domain).isEqualToDictionary(pins)) {
+        throw Error("Could not verify the Dock update")
+    }
+}
+
+function tile(path, folder) {
+    const url = ObjC.unwrap($.NSURL.fileURLWithPathIsDirectory(path, true).absoluteString)
+    const data = { "file-data": { _CFURLString: url, _CFURLStringType: 15 } }
+    if (folder) Object.assign(data, stack)
+    return { "tile-type": folder ? "directory-tile" : "file-tile", "tile-data": data }
+}
+
+// The Dock adds machine-specific fields and can store paths as URLs or plain text.
+function matches(pins, paths) {
+    const arrays = keys.map(k => pins.objectForKey(k))
+    if (Number(arrays[0].count) !== paths.length || Number(arrays[1].count) !== 1) return false
+    return paths.concat("/Applications").every((path, i) => {
+        const folder = i === paths.length
+        const item = folder ? arrays[1].objectAtIndex(0) : arrays[0].objectAtIndex(i)
+        const data = item.objectForKey("tile-data")
+        const raw = ObjC.unwrap(data.valueForKeyPath("file-data._CFURLString")) || ""
+        const actual = raw.startsWith("file:") ? ObjC.unwrap($.NSURL.URLWithString(raw).path) : raw
+        return actual.replace(/\/$/, "") === path &&
+            ObjC.unwrap(item.objectForKey("tile-type")) === (folder ? "directory-tile" : "file-tile") &&
+            (!folder || Object.keys(stack).every(k => ObjC.unwrap(data.objectForKey(k)) === stack[k]))
+    })
+}
+
+function loadPins(path) {
+    return validate($.NSDictionary.dictionaryWithContentsOfFile(path))
+}
+
+function run([name, mode, snapshot, restore, ...paths]) {
+    const domain = $(name)
+    const before = validate(readPins(domain))
+    let target
+    if (restore) {
+        target = loadPins(restore)
+        if (before.isEqualToDictionary(target)) return "same"
+    } else {
+        if (!paths.length) throw Error("No usable apps")
+        if (matches(before, paths)) return "same"
+        target = $({ "persistent-apps": paths.map(p => tile(p, false)),
+                     "persistent-others": [tile("/Applications", true)] })
+    }
+    if (mode === "check") return "change"
+    if (mode === "snapshot") {
+        if (!before.writeToFileAtomically(snapshot, true)) throw Error("Unable to save Dock pins")
+        return "saved"
+    }
+    if (mode !== "apply" || !before.isEqualToDictionary(loadPins(snapshot))) return "changed"
+    savePins(domain, target)
+    return "applied"
+}
+JXA
+}
+
+setup_dock_native() {
+    setup_dock_js | /usr/bin/osascript -l JavaScript - com.apple.dock "$@"
+}
+
+# Plan against earlier app selections. At installation time use only real bundles.
+setup_dock_target() {
+    local phase_name=$1 name dir path binary i
+    dock_paths=(); dock_text=''; restore_file=''
+    if [[ -n "${dock_restore:-}" ]]; then
+        restore_file="$dock_root/$dock_restore/pins.plist"
+        setup_safe_parent "$restore_file" && [[ -f "$restore_file" && ! -L "$restore_file" ]] || return 11
+        dock_text="Restore apps and stacks from $dock_restore"
+        return 0
+    fi
+    for name in "${dock_apps[@]}"; do
+        path=''
+        case "$name" in
+            Apps|Photos)
+                if [[ "$name" == Apps && ! -d /System/Applications/Apps.app ]]; then name=Launchpad; fi
+                path="/System/Applications/$name.app"
+                [[ -f "$path/Contents/Info.plist" ]] || return 11 ;;
+            *)
+                for dir in /Applications "$HOME/Applications"; do
+                    [[ -f "$dir/$name.app/Contents/Info.plist" ]] || continue
+                    for binary in "$dir/$name.app/Contents/MacOS/"*; do
+                        if [[ -f "$binary" && -x "$binary" ]]; then path="$dir/$name.app"; break 2; fi
+                    done
+                done
+                if [[ -z "$path" && "$phase_name" == check ]]; then
+                    for ((i=0; i<item_count; i++)); do
+                        if [[ "${app[i]}" == "$name.app" && "${picked[i]}" == 1 && "${plan[i]:-new}" == new ]]; then
+                            path="/Applications/$name.app"; break
+                        fi
+                    done
+                fi ;;
+        esac
+        [[ -n "$path" ]] || continue
+        dock_paths+=("$path")
+        dock_text="${dock_text:+$dock_text → }$name"
+    done
+    dock_text+=" → Applications (grid)"
+}
+
+setup_check_dock() {
+    local dock_root="$HOME/.config/mac-setup/dock-backups" restore_file dock_text state
+    local -a dock_paths
+    setup_safe_parent "$dock_root/check" || return 11
+    setup_dock_target check || return 11
+    state=$(setup_dock_native check '' "$restore_file" "${dock_paths[@]}" 2>/dev/null) || return 11
+    case "$state" in
+        same) dock_summary=$dock_text; return 10 ;;
+        change) dock_summary=$dock_text ;;
+        *) return 11 ;;
+    esac
+}
+
+setup_restart_dock() {
+    /usr/bin/killall -u "$(/usr/bin/id -un)" Dock 2>/dev/null ||
+        setup_remind 'Sign out and back in to refresh the Dock.'
+}
+
+setup_apply_dock() {
+    local dock_root="$HOME/.config/mac-setup/dock-backups" restore_file dock_text state reply backup snapshot proposed
+    local -a dock_paths
+    setup_dock_target apply || return 11
+    proposed=$dock_text
+    snapshot=$(mktemp "$scratch/dock.XXXXXXXX") || return 1
+    if [[ -n "$restore_file" ]]; then
+        cp "$restore_file" "$snapshot.restore" || return 1
+        restore_file="$snapshot.restore"
+    fi
+    state=$(setup_dock_native snapshot "$snapshot" "$restore_file" "${dock_paths[@]}") || return 1
+    [[ "$state" != same ]] || return 10
+    [[ "$state" == saved ]] || return 1
+    printf '\n  %s\n  This replaces all pinned apps and stacks. Other pins will be removed.\n' "$dock_text"
+    printf '  Your files and apps stay installed. The current pins will be backed up locally.\n\n'
+    if ! setup_input 'Type dock to replace pins and restart the Dock' 'Enter to keep the current Dock' ||
+        [[ "$reply" != dock ]]; then
+        deferred=1
+        setup_remind 'Kept your Dock layout.'
+        return 0
+    fi
+    if [[ -z "$restore_file" ]]; then
+        setup_dock_target apply || return 11
+        [[ "$proposed" == "$dock_text" ]] || return 11
+    fi
+    setup_safe_parent "$dock_root/check" || return 11
+    mkdir -p "$dock_root" || return 1
+    backup=$(mktemp -d "$dock_root/dock.XXXXXXXX") || return 1
+    setup_create "$backup/pins.plist" 600 < "$snapshot" || return 1
+    printf '  Saved current pins in ~/.config/mac-setup/dock-backups/%s\n' "${backup##*/}"
+    printf '  Restore them with --restore-dock %s\n' "${backup##*/}"
+    state=$(setup_dock_native apply "$backup/pins.plist" "$restore_file" "${dock_paths[@]}") || return 1
+    case "$state" in
+        same) return 10 ;;
+        changed) printf '  Dock changed since confirmation. Keeping your current pins.\n'; return 11 ;;
+        applied)
+            setup_remind "To undo the Dock change, rerun with --restore-dock ${backup##*/}"
+            setup_restart_dock ;;
+        *) return 1 ;;
+    esac
+}
+
 setup_preferences_catalog() {
+    dock_apps=(Apps Mimestream 'Google Chrome' Photos ChatGPT Rex Spotify Obsidian)
     setup_group desktop 'macOS preferences'
     setup_item pref-dark task 1 'Use Dark appearance'
     setup_item pref-scroll task 1 'Turn off natural scrolling'
     setup_item pref-recents task 1 'Hide recently used apps in the Dock'
+    setup_item dock task 0 'Match Oz’s Dock layout'
     setup_item pref-tiling task 1 'Disable edge, top and Option-drag tiling and tiled window margins'
     setup_item pref-icons task 1 'Use icon view for new Finder windows'
     setup_item pref-drives task 1 'Show external and removable disks on the desktop and hide internal disks'
@@ -1806,6 +2023,14 @@ Enable Starship through ~/.config/mac-setup/init.zsh.'
         pref-dark) about='Give macOS and supported apps a dark appearance.' ;;
         pref-scroll) about='Reverse the default scrolling direction for this user.' ;;
         pref-recents) about='Hide the recent apps section while keeping your Dock pins.' ;;
+        dock)
+            about='Replace pinned apps and stacks after a separate confirmation.'
+            local dock_name
+            for dock_name in "${dock_apps[@]}"; do action="${action:+$action → }$dock_name"; done
+            action+=" → Applications (grid, sorted by name)."
+            if [[ -n "${dock_restore:-}" ]]; then action="Restore the two pin lists from backup $dock_restore."; fi
+            note='Back up pins locally, update them with osascript and restart the Dock.'
+            if [[ -z "${dock_restore:-}" ]]; then note+=' Skip missing apps. Use Launchpad if Apps is unavailable.'; fi ;;
         pref-tiling) about='Turn off edge, top and Option-drag tiling and tile margins.' ;;
         pref-icons) about='Use icons as the default view for new Finder windows.' ;;
         pref-drives) about='Show external and removable media on the desktop. Hide internal disks.' ;;
@@ -2027,7 +2252,11 @@ setup_finish() {
     if (( keep_count )); then printf '  %d preserved\n' "$keep_count"; fi
     for note in "${todo[@]}"; do printf '  [ ] %s\n' "$note"; done
     if [[ -n "$retries" ]]; then
-        printf '\n  Remaining items  ·  rerun with --only %s\n' "$retries"
+        if [[ -n "${dock_restore:-}" ]]; then
+            printf '\n  Restore paused  ·  rerun with --restore-dock %s\n' "$dock_restore"
+        else
+            printf '\n  Remaining items  ·  rerun with --only %s\n' "$retries"
+        fi
         return 1
     fi
     if (( count )); then
@@ -2138,6 +2367,8 @@ setup_preflight() {
 setup_main() {
     local dry=0 resume_review=0 only='' status reply choice bold='' plain='' accent='' muted='' warn=''
     local login_path=$PATH
+    local dock_restore='' dock_summary='' i
+    local -a dock_apps
     local item_count=0 group_count=0 need_clt need_brew selected_count ready present preserved manual
     local -a group_id title group id kind picked initial active label app requires phase stages plan remembered
     remembered=()
@@ -2157,6 +2388,12 @@ setup_main() {
             --only)
                 if [[ -n "$only" || -z "${2:-}" ]]; then setup_usage >&2; return 2; fi
                 only=$2; shift ;;
+            --restore-dock)
+                if [[ -n "$only" || ! "${2:-}" =~ ^dock\.[a-zA-Z0-9]{8}$ ]]; then setup_usage >&2; return 2; fi
+                dock_restore=$2; only=dock; shift
+                for ((i=0; i<item_count; i++)); do
+                    if [[ ${id[i]} == dock ]]; then label[i]='Restore saved Dock pins'; fi
+                done ;;
             *) setup_usage >&2; return 2 ;;
         esac
         shift
@@ -2422,6 +2659,7 @@ setup_store() {
 setup_task() {
     local reply
     case "$1" in
+        dock) setup_apply_dock ;;
         omz|plugin-*|prompt) setup_shell_task "$1" ;;
         nvm) setup_nvm ;;
         python-latest) setup_python latest ;;

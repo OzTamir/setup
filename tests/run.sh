@@ -732,3 +732,91 @@ pass 'stopping during prerequisites goes directly to the remaining work'
     [[ $manual == 0 && $present == 1 && $need_brew == 0 ]]
 )
 pass 'offer compatible Xcode releases without pulling in mas on older macOS'
+
+(
+    # Use a temporary preferences domain for the native macOS round trip.
+    HOME="$tmp/dock home"; mkdir "$HOME"
+    scratch="$tmp/dock-stage"; mkdir "$scratch"
+    local_prefs="$tmp/fixture-dock"
+    setup_dock_native() {
+        [[ "$local_prefs" == "$tmp/fixture-dock" && "$tmp" == /* ]] || exit 97
+        setup_dock_js | /usr/bin/osascript -l JavaScript - "$local_prefs" "$@"
+    }
+    restarted=0; deferred=0; todo=()
+    setup_restart_dock() { restarted=$((restarted+1)); }
+    setup_input() { reply=$answer; }
+    group_count=0; item_count=0
+    setup_catalog
+    [[ "${dock_apps[*]}" == 'Apps Mimestream Google Chrome Photos ChatGPT Rex Spotify Obsidian' ]]
+    for ((i=0; i<item_count; i++)); do
+        if [[ ${id[i]} == dock ]]; then
+            [[ ${picked[i]} == 0 && ${phase[group[i]]} == 4 ]] || fail 'Dock replacement must be opt-in and run last'
+        fi
+    done
+    setup_only dock; setup_resolve
+    expect_status 11 setup_check_dock
+    cat > "$local_prefs.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>persistent-apps</key><array>
+<dict><key>tile-type</key><string>spacer-tile</string><key>tile-data</key><dict><key>book</key><data>AQID</data></dict></dict>
+</array>
+<key>persistent-others</key><array/>
+<key>keep-this</key><string>preserved</string>
+</dict></plist>
+PLIST
+    dock_apps=(Photos 'Fixture Player' 'Missing Fixture')
+    fixture="$HOME/Applications/Fixture Player.app/Contents"
+    mkdir -p "$fixture/MacOS"; touch "$fixture/Info.plist" "$fixture/MacOS/player"
+    chmod +x "$fixture/MacOS/player"
+    setup_scan
+    [[ $ready == 1 && $need_brew == 0 && $need_clt == 0 ]]
+    [[ "$dock_summary" == 'Photos → Fixture Player → Applications (grid)' ]]
+    cp "$local_prefs.plist" "$tmp/unchanged"
+    answer=''
+    setup_task dock > "$tmp/decline"
+    [[ $deferred == 1 && $restarted == 0 && ! -e "$HOME/.config" ]]
+    cmp "$local_prefs.plist" "$tmp/unchanged"
+    answer=dock; deferred=0; todo=()
+    setup_task dock > "$tmp/applied"
+    [[ $restarted == 1 && $deferred == 0 ]]
+    expect_status 10 setup_check_dock
+    expect_status 10 setup_task dock
+    [[ $restarted == 1 ]]
+    plist_value() { /usr/bin/plutil -extract "$1" raw "$local_prefs.plist"; }
+    [[ $(plist_value persistent-apps.0.tile-data.file-data._CFURLString) == 'file:///System/Applications/Photos.app/' ]]
+    [[ $(plist_value persistent-apps.1.tile-data.file-data._CFURLString) == *'Fixture%20Player.app/' ]]
+    [[ $(plist_value persistent-others.0.tile-data.file-data._CFURLString) == 'file:///Applications/' ]]
+    [[ $(plist_value persistent-others.0.tile-data.arrangement) == 1 ]]
+    [[ $(plist_value persistent-others.0.tile-data.displayas) == 1 ]]
+    [[ $(plist_value persistent-others.0.tile-data.showas) == 2 ]]
+    [[ $(plist_value keep-this) == preserved ]]
+    dock_restore=${todo[0]##* }
+    [[ $dock_restore =~ ^dock\.[a-zA-Z0-9]{8}$ ]]
+    saved="$HOME/.config/mac-setup/dock-backups/$dock_restore/pins.plist"
+    [[ $(stat -f %Lp "$saved") == 600 && $(/usr/bin/plutil -extract persistent-apps.0.tile-data.book raw "$saved") == AQID ]]
+    expect_status 2 setup_main --restore-dock ../bad --dry-run 2>/dev/null
+    setup_main --restore-dock "$dock_restore" --dry-run > "$tmp/restore-preview"
+    grep -q "Restore apps and stacks from $dock_restore" "$tmp/restore-preview"
+    (
+        setup_gate() { choice=stop; }
+        setup_scan
+        expect_status 1 setup_apply > "$tmp/paused-restore"
+        grep -q -- "rerun with --restore-dock $dock_restore" "$tmp/paused-restore"
+        if grep -q -- '--only dock' "$tmp/paused-restore"; then fail 'lost restore ID'; fi
+    )
+    setup_task dock > "$tmp/restored"
+    [[ $restarted == 2 && $(plist_value persistent-apps.0.tile-type) == spacer-tile && $(plist_value keep-this) == preserved ]]
+    [[ $(plist_value persistent-apps.0.tile-data.book) == AQID ]]
+    dock_restore=''
+    # Pin changes between the prompt and approval must cancel the write.
+    setup_input() {
+        defaults write "$local_prefs" persistent-apps -array
+        reply=dock
+    }
+    expect_status 11 setup_task dock > "$tmp/race"
+    [[ $restarted == 2 && $(plist_value persistent-apps) == 0 ]]
+    defaults write "$local_prefs" contents-immutable -bool true
+    expect_status 11 setup_check_dock
+)
+pass 'Dock opt-in, order, stack options, missing apps, backup, undo, concurrent edits and locked settings'
