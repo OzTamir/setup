@@ -138,10 +138,16 @@ pass 'preferences and error handling with mocked defaults'
 
 (
     brew_bin="$tmp/mock/bin/brew"; mkdir -p "$tmp/mock/bin"
+    export HOMEBREW_ASK=1
+    unset HOMEBREW_NO_ASK
     cat > "$brew_bin" <<'FAKE'
 #!/bin/bash
-echo "$*" >> "$HOME/brew-log"
-case "$1" in list) [[ $3 == present ]] ;; install) exit 0 ;; *) exit 1 ;; esac
+echo "$* ask=${HOMEBREW_ASK-unset} no_ask=${HOMEBREW_NO_ASK-unset}" >> "$HOME/brew-log"
+case "$1" in
+    list) [[ $3 == present ]] ;;
+    install) [[ $HOMEBREW_NO_INSTALL_CLEANUP == 1 && $HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK == 1 ]] ;;
+    *) exit 1 ;;
+esac
 FAKE
     chmod +x "$brew_bin"
     mkdir -p "$HOME/Applications/Example.app"
@@ -157,9 +163,17 @@ FAKE
     ln -s /absent "$HOME/Applications/Dangling.app"
     expect_status 11 setup_check_app Dangling.app
     setup_brew_package missing cask Missing.app
-    [[ $(cat "$HOME/brew-log") == $'list --formula present\nlist --cask missing\ninstall --cask missing' ]]
+    setup_brew_package test-formula formula ''
+    [[ "$HOMEBREW_ASK" == 1 && -z "${HOMEBREW_NO_ASK+x}" ]]
+    diff -u "$HOME/brew-log" - <<'EXPECTED'
+list --formula present ask=1 no_ask=unset
+list --cask missing ask=1 no_ask=unset
+install --cask missing ask=unset no_ask=1
+list --formula test-formula ask=1 no_ask=unset
+install --formula test-formula ask=unset no_ask=1
+EXPECTED
 )
-pass 'existing formula, standalone app and missing cask'
+pass 'skip installed packages and scope automatic dependency approval to installs'
 
 (
     export HOME="$tmp/clean mac" XDG_CONFIG_HOME="$tmp/clean mac/.config"
@@ -545,11 +559,14 @@ pass 'explanations for every item, command parity, privacy and unknown IDs'
     # Compare the explanation against the actual cask dispatch, without Homebrew.
     group_count=0; item_count=0
     setup_catalog
-    brew_bin=mock_editor_brew
-    mock_editor_brew() {
-        if [[ $1 == list ]]; then return 1; fi
-        printf 'brew %s\n' "$*"
-    }
+    brew_bin="$tmp/editor-brew/bin/brew"
+    mkdir -p "${brew_bin%/*}"
+    cat > "$brew_bin" <<'BREW'
+#!/bin/bash
+if [[ $1 == list ]]; then exit 1; fi
+printf 'brew %s\n' "$*"
+BREW
+    chmod +x "$brew_bin"
     legacy_status=0
     setup_check_app() {
         if [[ $1 == Cursor.app ]]; then return "$legacy_status"; fi

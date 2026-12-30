@@ -405,7 +405,10 @@ setup_preview() {
     printf '\n  Mac setup   /   %s selected   ·   %s ready   ·   %s present   ·   %s preserved\n' \
         "$selected_count" "$ready" "$present" "$preserved"
     if (( need_clt )); then printf '  Check Apple Command Line Tools and install if missing.\n'; fi
-    if (( need_brew )); then printf '  Check Homebrew and prepare the shell environment.\n'; fi
+    if (( need_brew )); then
+        printf '  Check Homebrew and prepare the shell environment.\n'
+        printf '  Homebrew installs required dependencies with each approved package.\n'
+    fi
     for ((i=0; i<item_count; i++)); do
         (( active[i] && (stage < 0 || phase[group[i]] == stage) )) || continue
         if (( prev != group[i] )); then
@@ -468,7 +471,7 @@ setup_dimensions() {
     fi
 }
 
-# Gum owns wizard prompts and the document viewer. Checklists use
+# Gum owns wizard prompts, the document viewer and formula spinners. Checklists use
 # one terminal frame so the focused row and its explanation move together.
 ui_restore() {
     if [[ -n "${saved_tty:-}" ]]; then
@@ -802,7 +805,7 @@ setup_explain_id() {
             printf '\n  %s\n\n%s\n\nSetup steps\n%s\n\n%s\n' "${label[i]}" "$about" "$action" "$note"
             if [[ -n ${requires[i]} ]]; then printf 'Requires %s\n' "${requires[i]}"; fi
             case "${kind[i]}" in
-                formula|cask) printf 'Uses Homebrew and Apple Command Line Tools if needed.\n' ;;
+                formula|cask) printf 'Uses Homebrew and Apple Command Line Tools if needed. Required dependencies install automatically.\n' ;;
             esac
             return 0
         fi
@@ -894,7 +897,7 @@ ui_explanation() {
         setup_leave_screen
         if { printf '\n  %s%s%s\n\n%s\n\n%s%s%s\n%s\n\n%s\n' "$bold" "$text" "$plain" "$about" "$accent" "$label_type" "$plain" "$action" "$note"
              if [[ ${kind[i]} == formula || ${kind[i]} == cask ]]; then
-                 printf '\nHomebrew and Apple Command Line Tools are prepared if missing.\n'
+                 printf '\nHomebrew and Apple Command Line Tools are prepared if missing.\nRequired dependencies install automatically.\n'
              fi
              printf '\nPress q to return to your choices.\n'
            } | setup_pager; then return 0; else j=$?; fi
@@ -1756,15 +1759,25 @@ setup_identity() {
 
 setup_brew_package() {
     local token=$1 type=$2 bundle=$3
+    local -a brew_install
     setup_check_package "$token" "$type" "$bundle" || return $?
     if "$brew_bin" list "--$type" "$token" >/dev/null 2>&1; then
         printf '  Already installed via Homebrew.\n'
         return 0
     fi
-    # Homebrew can ask about dependencies even for a formula such as Git.
-    # A spinner captures the question while Brew still waits on the terminal.
-    HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-        "$brew_bin" install "--$type" "$token"
+    # Group approval includes dependencies. Scope this to the install command,
+    # including on older Brew versions that opt in to prompts with HOMEBREW_ASK.
+    brew_install=(/usr/bin/env -u HOMEBREW_ASK HOMEBREW_NO_ASK=1
+        HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+        "$brew_bin" install "--$type" "$token")
+    if [[ "$type" == formula && -n "${gum_bin:-}" ]]; then
+        # Never leave a hidden formula prompt waiting on the user's keyboard.
+        "$gum_bin" spin --show-error --spinner dot --spinner.foreground 6 \
+            --title "Installing $token" -- "${brew_install[@]}" </dev/null
+    else
+        # App installers can still need an administrator password.
+        "${brew_install[@]}"
+    fi
 }
 
 # Pin new checkouts. Existing checkouts are user-owned and never reset.
@@ -2429,7 +2442,7 @@ setup_gate() {
         done
         if (( y+1 < last-2 )); then
             ui_put "$((y+1))" 2 248 'Each group asks for approval.'
-            if (( need_brew && y+2 < last-2 )); then ui_put "$((y+2))" 2 248 'Homebrew is added if missing.'; fi
+            if (( need_brew && y+2 < last-2 )); then ui_put "$((y+2))" 2 248 'Includes Homebrew dependencies.'; fi
         fi
         local input_indent=$((vx+1))
         ui_footer 'Esc  Review' 'Install'
@@ -2449,6 +2462,7 @@ setup_gate() {
         y=$first
         ui_put "$y" 2 255 "${stages[stage]}" 233 0 1
         hint="Install $count $noun on this Mac"
+        if (( need_brew && vw >= ${#hint}+28 )); then hint+='  ·  Includes dependencies'; fi
         ui_put "$((y+1))" 2 115 "$hint"
         ui_wrap "$((vw-6))" "$names"
         y=$((y+3))

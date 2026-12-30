@@ -380,45 +380,65 @@ check "2 completed"
 completed
 puts stderr "ok  scoped pages, full plan and the next group"
 
-# Exercise the real package runner with a formula that waits for a key.
-# A captured prompt would time out before Expect can send its answer.
+# Run through the real spinner without sending any dependency answers.
+# A failed formula must expose the error. Casks must keep a working TTY.
 spawn /bin/bash -c {
     source ./install.sh || exit 1
+    export HOMEBREW_ASK=1
+    unset HOMEBREW_NO_ASK
     cat > "$HOME/fixture-brew" <<'BREW'
 #!/bin/bash
-[[ "$*" == "list --formula git" ]] && exit 1
-[[ "$*" == "install --formula git" && -t 0 && -t 1 && -t 2 ]] || exit 91
+if [[ "$1" == list ]]; then exit 1; fi
+[[ "$HOMEBREW_NO_ASK" == 1 && -z "${HOMEBREW_ASK+x}" ]] || exit 91
 [[ "$HOMEBREW_NO_INSTALL_CLEANUP" == 1 && "$HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK" == 1 ]] || exit 92
-printf 'Git requires dependencies. Proceed? [y/n] '
-IFS= read -rsn 1 answer || exit 93
-if [[ "$answer" != y ]]; then printf '\nDeclined dependencies\n' >&2; exit 1; fi
-printf '\nDownloading Git dependencies\n' >&2
+case "$*" in
+    'install --formula git')
+        [[ ! -t 0 ]] || exit 93
+        if IFS= read -r -n 1 answer; then exit 94; fi
+        sleep 0.4
+        if [[ ! -e "$HOME/git-attempt" ]]; then
+            touch "$HOME/git-attempt"
+            printf 'Fixture download failed\n' >&2
+            exit 1
+        fi ;;
+    'install --cask notion')
+        [[ -t 0 && -t 1 && -t 2 ]] || exit 95
+        printf 'Fixture app installer needs input: '
+        IFS= read -r answer && [[ "$answer" == ok ]] || exit 96 ;;
+    *) exit 97 ;;
+esac
 BREW
     chmod +x "$HOME/fixture-brew" || exit 1
     setup_check_package() { return 0; }
     setup_requirements() { brew_bin="$HOME/fixture-brew"; }
-    setup_main --only git
+    setup_main --only git,notion
     exit $?
 } setup-brew
 begin
-category 1 1
+category 1 2
 check "brew install --formula git"
+enter
+category 2 2
+check "brew install --cask notion"
 enter
 approval
 key "install"
 enter
-check "Git requires dependencies. Proceed? \[y/n\]"
-key "n"
-check "Declined dependencies"
+check "Installing git"
+check "Fixture download failed"
 check "Retry this step"
 enter
-check "Git requires dependencies. Proceed? \[y/n\]"
-key "y"
-check "Downloading Git dependencies"
+check "Installing git"
+check "Install 1 item on this Mac"
+check "Includes dependencies"
+enter
+check "Fixture app installer needs input"
+key "ok"
+enter
 check "Setup complete"
-check "1 completed"
+check "2 completed"
 completed
-puts stderr "ok  visible Homebrew dependency confirmation, decline, retry and single-key approval"
+puts stderr "ok  unattended formula spinner, visible failures, retry and interactive cask"
 
 # Drive the real recovery menu after a failed first attempt.
 spawn /bin/bash -c {
