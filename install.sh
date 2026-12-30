@@ -431,6 +431,13 @@ setup_preview() {
         if [[ ${id[i]} == dock && -n "$dock_summary" ]]; then
             printf '      %s\n' "$dock_summary"
             if [[ ${plan[i]} == new ]]; then printf '      Replacing pins requires separate approval.\n'; fi
+            # The editable draft may contain unavailable apps. Only show
+            # the resolved pins here, even in the expanded plan.
+            if [[ ${2:-} == explain && ${plan[i]} == new ]]; then
+                setup_explain "$i" || return 1
+                printf '      %s\n\n' "$note"
+            fi
+            continue
         fi
         if [[ ${2:-} == explain && ${plan[i]} == new ]]; then
             setup_explain "$i" || return 1
@@ -601,7 +608,7 @@ ui_footer() {
             shortcut=${keys%%"$word"*}
             at=$((at+${#shortcut}))
             case "$word" in
-                Esc|↑↓|Space|Tab|A|E|I|Q|S)
+                Esc|↑↓|←→|Space|Tab|A|E|I|Q|S)
                     ui_put "$foot" "$at" 153 "$word" 233 0 1 ;;
             esac
             keys=${keys#*"$word"}
@@ -862,6 +869,9 @@ ui_explanation() {
         11) status='Existing setup protected. This item will be skipped.'; badge=222 ;;
         12) status='Reminder only. You make this change yourself.'; badge=222 ;;
     esac
+    if [[ "${id[i]}" == dock && -z "${dock_restore:-}" && "${inspection[i]}" == 10 ]]; then
+        status='Already matches. You can still edit the order.'
+    fi
     case "${requires[i]}" in
         omz) if (( parent[i] < 0 )); then note="Requires Oh My Zsh. $note"; fi ;;
         gh) note="Requires GitHub CLI. $note" ;;
@@ -874,6 +884,7 @@ ui_explanation() {
         manual) label_type='Manual step' ;;
         *) case "${id[i]}" in pref-*) label_type='System settings' ;; xcode|amphetamine) label_type='App Store command' ;; esac ;;
     esac
+    if [[ "${id[i]}" == dock && -z "${dock_restore:-}" ]]; then label_type='Starting order'; fi
     if [[ ${id[i]} == xcode && ${inspection[i]} == 12 ]]; then
         label_type='Manual step'
         action='Choose a compatible version from Apple Developer.'
@@ -985,16 +996,212 @@ ui_toggle() {
     checks[i]=$((1-checks[i]))
 }
 
+# Both Dock screens use indexes into the same local inventory. A bundle
+# name is display data only, never an array subscript or a shell command.
+ui_dock_list() {
+    local y=$1 h=$2 w=$3 numbered=$4 j i marker bg fg ink weight badge
+    if (( offset > pos )); then offset=$pos; fi
+    if (( pos >= offset+h )); then offset=$((pos-h+1)); fi
+    if (( offset+h > count )); then offset=$((count-h)); fi
+    (( offset >= 0 )) || offset=0
+    for ((j=offset; j<count && j<offset+h; j++)); do
+        i=${items[j]}
+        marker=' '; bg=233; fg=252; weight=0
+        if (( j == pos )); then marker='›'; bg=60; fg=255; weight=1; fi
+        badge=${states[i]}
+        case "$badge" in
+            Installed) ink=247 ;;
+            Selected) ink=153 ;;
+            Missing) ink=222 ;;
+        esac
+        if (( j == pos )) && [[ "$badge" == Installed ]]; then ink=255; fi
+        if (( numbered )); then printf -v marker '%s %2d' "$marker" "$((j+1))"; fi
+        ui_put "$y" 1 "$fg" " $marker  ${names[i]}" "$bg" "$((w-11))" "$weight"
+        ui_put "$y" "$((w-10))" "$ink" " $badge" "$bg" 11
+        y=$((y+1))
+    done
+}
+
+# Only offer unpinned apps. Filter literal substrings, including spaces,
+# without changing the caller's matching rules or rereading disk on each key.
+ui_dock_picker() {
+    local mode=$1 target=$2 pos=0 offset=0 query='' key title hint keys
+    local i j count h y shown match_case=1
+    local -a choices items
+    choices=()
+    for i in "${!names[@]}"; do
+        [[ "${states[i]}" != Missing ]] || continue
+        for j in "${draft[@]}"; do
+            if (( j == i )); then continue 2; fi
+        done
+        choices+=("$i")
+    done
+    title="Replace app  ·  $target"
+    if [[ "$mode" == add ]]; then title="Add app  ·  After $target"; fi
+    if shopt -q nocasematch; then match_case=0; fi
+    while :; do
+        items=()
+        shopt -s nocasematch
+        for i in "${choices[@]}"; do
+            if [[ "${names[i]}" == *"$query"* ]]; then items+=("$i"); fi
+        done
+        if (( match_case )); then shopt -u nocasematch; fi
+        count=${#items[@]}
+        ui_start 1 Customize
+        y=$first; hint="$count apps"
+        if (( count )); then hint="$((pos+1)) / $count"; fi
+        ui_put "$y" 2 255 "$title" 233 "$((vw-${#hint}-4))" 1
+        ui_put "$y" "$((vw-${#hint}))" 153 "$hint"
+        shown=$query
+        if (( ${#shown} > vw-12 )); then shown="…${shown:1+${#shown}-vw+12}"; fi
+        ui_put "$((y+1))" 1 153 " Search  ${shown}▏" 235 "$vw"
+        y=$((y+3)); h=$((last-y+1))
+        if (( count )); then
+            ui_dock_list "$y" "$h" "$vw" 0
+        else
+            ui_put "$y" 2 222 'No matching unpinned apps.'
+            ui_put "$((y+1))" 2 248 'Try another name or press Esc.'
+        fi
+        keys='Esc Cancel    ↑↓ Select    Type to filter'
+        if (( vw < 59 )); then keys='Esc Cancel  ↑↓ Select'; fi
+        if (( vw < 40 )); then keys='Esc Cancel  ↑↓'; fi
+        ui_footer "$keys" 'Choose'
+        ui_show
+        case "$key" in
+            up) if (( pos > 0 )); then pos=$((pos-1)); fi ;;
+            down) if (( pos+1 < count )); then pos=$((pos+1)); fi ;;
+            pgup) pos=$((pos-h)); (( pos >= 0 )) || pos=0 ;;
+            pgdown) if (( count )); then pos=$((pos+h)); (( pos < count )) || pos=$((count-1)); fi ;;
+            home) pos=0 ;;
+            end) if (( count )); then pos=$((count-1)); fi ;;
+            back) return 1 ;;
+            enter) if (( count )); then selection=${items[pos]}; return 0; fi ;;
+            $'\177'|$'\010') query=${query%?}; pos=0 ;;
+            $'\025') query=''; pos=0 ;;
+            space|[[:print:]])
+                if [[ "$key" == space ]]; then key=' '; fi
+                if (( ${#query} < 255 )); then query+=$key; pos=0; fi ;;
+        esac
+    done
+}
+
+# Draft changes stay here until Enter. Esc returns to the same checklist
+# with the last saved order, including when editing again from Review.
+ui_dock_editor() {
+    local name dock_path dock_status i j pos=0 offset=0 count available selection
+    local key x y w h hint keys next message='' panel
+    local -a names states original draft items
+    names=(); states=(); draft=(); original=()
+    while IFS= read -r name; do
+        setup_dock_resolve "$name" edit || :
+        names+=("$name"); states+=("$dock_status")
+    done < <(setup_dock_names | LC_ALL=C /usr/bin/sort -u)
+    for i in "${!names[@]}"; do
+        for j in "${!dock_apps[@]}"; do
+            if [[ "${names[i]}" == "${dock_apps[j]}" ]]; then draft[j]=$i; fi
+        done
+        for j in "${!dock_defaults[@]}"; do
+            if [[ "${names[i]}" == "${dock_defaults[j]}" ]]; then original[j]=$i; fi
+        done
+    done
+    if (( ${#draft[@]} != ${#dock_apps[@]} || ${#original[@]} != ${#dock_defaults[@]} )); then
+        setup_ui_error 1
+    fi
+    while :; do
+        count=${#draft[@]}; available=0
+        for i in "${draft[@]}"; do
+            if [[ "${states[i]}" != Missing ]]; then available=$((available+1)); fi
+        done
+        ui_start 1 Customize
+        y=$first; w=$vw; panel=0
+        if (( vw >= 68 )); then
+            panel=$((vw/2-3)); w=$((vw-panel-2)); x=$((w+3))
+            for ((i=first; i<=last; i++)); do ui_put "$i" "$x" 255 '' 235 "$panel"; done
+            x=$((x+2))
+            if (( last-first >= 13 )); then y=$((y+1)); fi
+            ui_put "$y" "$x" 255 'Edit pins' 235 0 1
+            ui_put "$((y+2))" "$x" 153 '← →   Move left or right' 235
+            ui_put "$((y+3))" "$x" 153 ' R    Replace app' 235
+            ui_put "$((y+4))" "$x" 153 ' A    Add after selection' 235
+            ui_put "$((y+5))" "$x" 153 ' D    Remove pin' 235
+            ui_put "$((y+6))" "$x" 153 ' 0    Reset to Oz’s order' 235
+            ui_put "$((y+8))" "$x" 248 'Missing apps are skipped.' 235
+            if (( y+11 <= last )); then
+                ui_put "$((y+10))" "$x" 248 'Selected apps are pinned' 235
+                ui_put "$((y+11))" "$x" 248 'once installed.' 235
+            fi
+        else
+            ui_put "$last" 2 153 'R Replace  A Add  D Remove  0 Reset'
+        fi
+        y=$first; hint="$((pos+1)) / $count"
+        ui_put "$y" 2 255 'Dock order' 233 0 1
+        ui_put "$y" "$((w-${#hint}))" 153 "$hint" 233 0 1
+        if [[ -n "$message" ]]; then
+            ui_put "$((y+1))" 2 222 "$message"
+        elif (( !panel )); then
+            ui_put "$((y+1))" 2 248 '↑↓ Select   ←→ Move left or right'
+        else
+            ui_put "$((y+1))" 2 248 'Left to right, after Finder'
+        fi
+        y=$((y+3)); h=$((last-y+1))
+        if (( !panel )); then h=$((h-1)); fi
+        if (( h >= 10 )); then
+            h=$((h-2))
+            ui_put "$((y+h+1))" 2 248 'Folder   Applications (grid)'
+        fi
+        items=("${draft[@]}")
+        ui_dock_list "$y" "$h" "$w" 1
+        keys='Esc Discard    ↑↓ Select    ←→ Reorder'
+        if (( !panel )); then keys='Esc Discard edits'; fi
+        ui_footer "$keys" 'Save'
+        ui_show
+        message=''
+        case "$key" in
+            up|k) if (( pos > 0 )); then pos=$((pos-1)); fi ;;
+            down|j) if (( pos+1 < count )); then pos=$((pos+1)); fi ;;
+            home|g) pos=0 ;;
+            end|G) pos=$((count-1)) ;;
+            pgup) pos=$((pos-h)); (( pos >= 0 )) || pos=0 ;;
+            pgdown) pos=$((pos+h)); (( pos < count )) || pos=$((count-1)) ;;
+            left|right)
+                next=$((pos-1))
+                if [[ "$key" == right ]]; then next=$((pos+1)); fi
+                if (( next >= 0 && next < count )); then
+                    draft[pos]=${items[next]}; draft[next]=${items[pos]}; pos=$next
+                fi ;;
+            r|R|space)
+                if ui_dock_picker replace "${names[draft[pos]]}"; then draft[pos]=$selection; fi ;;
+            a|A)
+                if ui_dock_picker add "${names[draft[pos]]}"; then
+                    pos=$((pos+1))
+                    draft=("${draft[@]:0:pos}" "$selection" "${draft[@]:pos}")
+                fi ;;
+            d|D|$'\177'|$'\010')
+                if (( count == 1 )); then message='Keep at least one app.'; continue; fi
+                unset 'draft[pos]'; draft=("${draft[@]}")
+                if (( pos == count-1 )); then pos=$((pos-1)); fi ;;
+            0) draft=("${original[@]}"); pos=0 ;;
+            back) return 1 ;;
+            enter)
+                if (( !available )); then message='Add or replace a missing app.'; continue; fi
+                dock_apps=()
+                for i in "${draft[@]}"; do dock_apps+=("${names[i]}"); done
+                return 0 ;;
+        esac
+    done
+}
+
 setup_category() {
     local b=$1 number=$2 total=$3 next=$4 i j text key pos=0 offset=0 num=0 count
     local x y h w code hint keys button selected panel bar status
-    local p branch indent ink displayed fold_key
+    local p branch indent ink displayed fold_key dock_index=-1
     local -a visible checks inspection parent last_child effective
     local -a shown child_count child_selected
     checks=(); inspection=(); effective=()
     ui_page_rows
     for i in "${visible[@]}"; do
         checks[i]=${picked[i]}
+        if [[ "${id[i]}" == dock && -z "${dock_restore:-}" ]]; then dock_index=$i; fi
         p=${parent[i]}
         if (( p >= 0 )); then
             child_count[p]=$((child_count[p]+1))
@@ -1107,6 +1314,10 @@ setup_category() {
         if (( vw < 71 )); then keys='Esc Back  Space Toggle  A All  I Details'; fi
         if (( vw < 57 )); then keys='Esc Back  Space Toggle  I Info'; fi
         if (( vw < 47 )); then keys='Esc  Space  I Info'; fi
+        if (( dock_index >= 0 )) && (( effective[dock_index] )); then
+            button='Edit Dock'
+            if (( ${#keys}+21 > vw )); then button='Edit'; fi
+        fi
         # Tab on a child folds the whole branch and focuses its parent.
         p=${shown[pos]}
         if (( parent[p] >= 0 )); then p=${parent[p]}; fi
@@ -1144,6 +1355,9 @@ setup_category() {
             i|I|'?') ui_explanation "${shown[pos]}" 0 0 0 0 1 ;;
             back|left) choice=back; return 0 ;;
             enter|right)
+                if (( dock_index >= 0 )) && (( effective[dock_index] )); then
+                    ui_dock_editor || continue
+                fi
                 for i in "${visible[@]}"; do
                     picked[i]=${effective[i]}
                     p=${parent[i]}
@@ -1285,6 +1499,19 @@ setup_review() {
             done
             y=$((y+1))
         done
+        # Use spare space for the resolved order, including in a Dock-only
+        # review. The full plan and final approval always show every pin.
+        if [[ -n "$dock_summary" ]] && (( last-y >= 2 )); then
+            ui_wrap "$((vw-4))" "$dock_summary"
+            if (( ${#wrapped[@]} < last-y )); then
+                y=$((y+1))
+                ui_put "$y" 2 255 'Dock layout' 233 0 1
+                for ((j=0; j<${#wrapped[@]}; j++)); do
+                    y=$((y+1))
+                    ui_put "$y" 2 153 "${wrapped[j]}"
+                done
+            fi
+        fi
         keys='Esc Back  ↑↓ Move  E Edit  I Full plan  Q Quit'
         if (( focus_row >= total )); then keys='Esc Back  ↑↓ Move  I Full plan  Q Quit'; fi
         if (( vw < 66 )); then keys='Esc Back  E Edit  I Plan  Q Quit'; fi
@@ -1666,9 +1893,64 @@ setup_dock_native() {
     setup_dock_js | /usr/bin/osascript -l JavaScript - com.apple.dock "$@"
 }
 
-# Plan against earlier app selections. At installation time use only real bundles.
+# Only use app names locally. Never run discovered executables or show
+# file paths, terminal control characters or unverified bundle metadata.
+setup_dock_names() {
+    local dir path name i
+    printf '%s\n' "${dock_defaults[@]}" "${dock_apps[@]}"
+    for dir in "${dock_dirs[@]}"; do
+        for path in "$dir"/*.app; do
+            [[ -d "$path" ]] || continue
+            name=${path##*/}; name=${name%.app}
+            case "$name" in
+                ''|*[[:cntrl:]]*|Finder) continue ;;
+                Launchpad) [[ -d /System/Applications/Apps.app ]] || continue ;;
+            esac
+            printf '%s\n' "$name"
+        done
+    done
+    for ((i=0; i<item_count; i++)); do
+        path=${app[i]}
+        [[ "$path" == *.app ]] || continue
+        name=${path##*/}
+        printf '%s\n' "${name%.app}"
+    done
+}
+
+# Use the same lookup for the editor, plan and final confirmation. Only a
+# real bundle can reach the native writer, even if installation was requested.
+setup_dock_resolve() {
+    local name=$1 mode=$2 dir binary i bundle
+    dock_path=''; dock_status=Missing
+    [[ -n "$name" && "$name" != */* && "$name" != *[[:cntrl:]]* ]] || return 1
+    if [[ "$name" == Apps && ! -d /System/Applications/Apps.app ]]; then name=Launchpad; fi
+    for dir in "${dock_dirs[@]}"; do
+        [[ -f "$dir/$name.app/Contents/Info.plist" ]] || continue
+        for binary in "$dir/$name.app/Contents/MacOS/"*; do
+            if [[ -f "$binary" && -x "$binary" ]]; then
+                dock_path="$dir/$name.app"; dock_status=Installed
+                return 0
+            fi
+        done
+    done
+    [[ "$mode" != apply ]] || return 1
+    for ((i=0; i<item_count; i++)); do
+        bundle=${app[i]##*/}
+        [[ "$bundle" == "$name.app" && "${picked[i]}" == 1 ]] || continue
+        if [[ "$mode" == edit ]]; then
+            # Review can be revisited, so an earlier scan may be stale.
+            setup_check_item "$i" || continue
+        elif [[ "${plan[i]:-new}" != new ]]; then
+            continue
+        fi
+        dock_path="/Applications/${app[i]}"; dock_status=Selected
+        return 0
+    done
+    return 1
+}
+
 setup_dock_target() {
-    local phase_name=$1 name dir path binary i
+    local phase_name=$1 name dock_path dock_status
     dock_paths=(); dock_text=''; restore_file=''
     if [[ -n "${dock_restore:-}" ]]; then
         restore_file="$dock_root/$dock_restore/pins.plist"
@@ -1677,31 +1959,12 @@ setup_dock_target() {
         return 0
     fi
     for name in "${dock_apps[@]}"; do
-        path=''
-        case "$name" in
-            Apps|Photos)
-                if [[ "$name" == Apps && ! -d /System/Applications/Apps.app ]]; then name=Launchpad; fi
-                path="/System/Applications/$name.app"
-                [[ -f "$path/Contents/Info.plist" ]] || return 11 ;;
-            *)
-                for dir in /Applications "$HOME/Applications"; do
-                    [[ -f "$dir/$name.app/Contents/Info.plist" ]] || continue
-                    for binary in "$dir/$name.app/Contents/MacOS/"*; do
-                        if [[ -f "$binary" && -x "$binary" ]]; then path="$dir/$name.app"; break 2; fi
-                    done
-                done
-                if [[ -z "$path" && "$phase_name" == check ]]; then
-                    for ((i=0; i<item_count; i++)); do
-                        if [[ "${app[i]}" == "$name.app" && "${picked[i]}" == 1 && "${plan[i]:-new}" == new ]]; then
-                            path="/Applications/$name.app"; break
-                        fi
-                    done
-                fi ;;
-        esac
-        [[ -n "$path" ]] || continue
-        dock_paths+=("$path")
+        setup_dock_resolve "$name" "$phase_name" || continue
+        dock_paths+=("$dock_path")
+        if [[ "$name" == Apps && "$dock_path" == */Launchpad.app ]]; then name=Launchpad; fi
         dock_text="${dock_text:+$dock_text → }$name"
     done
+    (( ${#dock_paths[@]} )) || return 11
     dock_text+=" → Applications (grid)"
 }
 
@@ -1724,10 +1987,10 @@ setup_restart_dock() {
 }
 
 setup_apply_dock() {
-    local dock_root="$HOME/.config/mac-setup/dock-backups" restore_file dock_text state reply backup snapshot proposed
-    local -a dock_paths
+    local dock_root="$HOME/.config/mac-setup/dock-backups" restore_file dock_text state reply backup snapshot i
+    local -a dock_paths proposed
     setup_dock_target apply || return 11
-    proposed=$dock_text
+    proposed=("${dock_paths[@]}")
     snapshot=$(mktemp "$scratch/dock.XXXXXXXX") || return 1
     if [[ -n "$restore_file" ]]; then
         cp "$restore_file" "$snapshot.restore" || return 1
@@ -1746,7 +2009,10 @@ setup_apply_dock() {
     fi
     if [[ -z "$restore_file" ]]; then
         setup_dock_target apply || return 11
-        [[ "$proposed" == "$dock_text" ]] || return 11
+        (( ${#dock_paths[@]} == ${#proposed[@]} )) || return 11
+        for i in "${!proposed[@]}"; do
+            [[ "${proposed[i]}" == "${dock_paths[i]}" ]] || return 11
+        done
     fi
     setup_safe_parent "$dock_root/check" || return 11
     mkdir -p "$dock_root" || return 1
@@ -1766,12 +2032,15 @@ setup_apply_dock() {
 }
 
 setup_preferences_catalog() {
-    dock_apps=(Apps Mimestream 'Google Chrome' Photos ChatGPT Rex Spotify Obsidian)
+    dock_defaults=(Apps Mimestream 'Google Chrome' Photos ChatGPT Rex Spotify Obsidian)
+    dock_apps=("${dock_defaults[@]}")
+    dock_dirs=(/System/Applications /Applications "$HOME/Applications" /System/Applications/Utilities
+               /Applications/Utilities '/Applications/Utilities/Adobe Creative Cloud/ACC')
     setup_group desktop 'macOS preferences'
     setup_item pref-dark task 1 'Use Dark appearance'
     setup_item pref-scroll task 1 'Turn off natural scrolling'
     setup_item pref-recents task 1 'Hide recently used apps in the Dock'
-    setup_item dock task 0 'Match Oz’s Dock layout'
+    setup_item dock task 0 'Select Dock Order'
     setup_item pref-tiling task 1 'Disable edge, top and Option-drag tiling and tiled window margins'
     setup_item pref-icons task 1 'Use icon view for new Finder windows'
     setup_item pref-drives task 1 'Show external and removable disks on the desktop and hide internal disks'
@@ -2024,13 +2293,17 @@ Enable Starship through ~/.config/mac-setup/init.zsh.'
         pref-scroll) about='Reverse the default scrolling direction for this user.' ;;
         pref-recents) about='Hide the recent apps section while keeping your Dock pins.' ;;
         dock)
-            about='Replace pinned apps and stacks after a separate confirmation.'
+            about='Select this option to edit your pins on the next screen.'
             local dock_name
             for dock_name in "${dock_apps[@]}"; do action="${action:+$action → }$dock_name"; done
             action+=" → Applications (grid, sorted by name)."
-            if [[ -n "${dock_restore:-}" ]]; then action="Restore the two pin lists from backup $dock_restore."; fi
-            note='Back up pins locally, update them with osascript and restart the Dock.'
-            if [[ -z "${dock_restore:-}" ]]; then note+=' Skip missing apps. Use Launchpad if Apps is unavailable.'; fi ;;
+            note='Type dock to confirm. Setup backs up your pins, replaces apps and stacks using osascript and restarts the Dock.'
+            if [[ -n "${dock_restore:-}" ]]; then
+                about='Restore pinned apps and stacks after a separate confirmation.'
+                action="Restore the two pin lists from backup $dock_restore."
+            else
+                note+=' Skip missing apps. Use Launchpad if Apps is unavailable.'
+            fi ;;
         pref-tiling) about='Turn off edge, top and Option-drag tiling and tile margins.' ;;
         pref-icons) about='Use icons as the default view for new Finder windows.' ;;
         pref-drives) about='Show external and removable media on the desktop. Hide internal disks.' ;;
@@ -2368,7 +2641,7 @@ setup_main() {
     local dry=0 resume_review=0 only='' status reply choice bold='' plain='' accent='' muted='' warn=''
     local login_path=$PATH
     local dock_restore='' dock_summary='' i
-    local -a dock_apps
+    local -a dock_apps dock_defaults dock_dirs
     local item_count=0 group_count=0 need_clt need_brew selected_count ready present preserved manual
     local -a group_id title group id kind picked initial active label app requires phase stages plan remembered
     remembered=()

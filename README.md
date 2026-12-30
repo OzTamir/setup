@@ -26,8 +26,6 @@ Run as yourself, without `sudo`. Setup downloads and verifies [Gum](https://gith
 
 Setup skips software it detects and preserves existing configuration. If you pause, the summary shows how to resume.
 
-**Match Oz’s Dock layout** is optional under **macOS settings**. Review the new order and type `dock` to replace your pins. Setup saves a local backup and prints the `--restore-dock` command to undo the change.
-
 Every push to `main` builds and tests the [Cloudflare Worker](worker/) before deploying the bundled installer to [setup.tamir.sh](https://setup.tamir.sh).
 
 [View the live script](https://setup.tamir.sh/install.sh) · [Update the catalog](.agents/skills/update-mac-setup/SKILL.md)

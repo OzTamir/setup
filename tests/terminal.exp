@@ -526,6 +526,70 @@ check "Cancelled"
 completed
 puts stderr "ok  editor aliases, VLC and independently selectable OpenScreen"
 
+# The fixture is selected for installation but has no bundle on this Mac.
+spawn /bin/bash -c {
+    source ./install.sh || exit 1
+    setup_catalog() {
+        setup_group media Media
+        setup_item vlc cask 1 "Fixture Player" "Fixture Player.app"
+        setup_preferences_catalog
+    }
+    setup_check_package() { return 0; }
+    setup_dock_native() { [[ $1 == check ]] || exit 90; echo change; }
+    setup_main --dry-run --only vlc,dock
+    exit $?
+} setup-dock-plan
+begin
+category 1 2
+check "Fixture Player"
+enter
+category 2 2
+check "Select Dock Order"
+enter
+check "Dock order"
+check "Mimestream"
+check "Google Chrome"
+check "Photos"
+key "a"
+check "Add app"
+key "fixture"
+enter
+check "Dock order"
+check "Fixture Player"
+back
+category 2 2
+enter
+check "Dock order"
+check "Obsidian"
+# Esc discarded the addition, so the same app is available as a replacement.
+down
+down
+key "r"
+check "Replace app"
+key "fixture"
+enter
+check "Dock order"
+check "Fixture Player"
+key "\033\[C"
+check "Dock order"
+enter
+check "Show plan"
+back
+category 2 2
+enter
+check "Dock order"
+check "Fixture Player"
+enter
+check "Show plan"
+enter
+check "Dock layout"
+set layout [regsub -all {\s+} [check "No changes made."] " "]
+if {![string match "*Photos → Fixture Player →*" $layout] || [string match "*Google Chrome*" $layout]} {
+    error "Dry run lost the edited Dock order"
+}
+completed
+puts stderr "ok  Dock add, discard, replace with planned app, reorder and revisit the dry-run plan"
+
 # The installation approval alone must not replace Dock pins.
 spawn /bin/bash -c {
     source ./install.sh || exit 1
@@ -542,8 +606,11 @@ spawn /bin/bash -c {
 } setup-dock
 begin
 category 1 1
-check "Match Oz"
+check "Select Dock Order"
 check "Space Toggle"
+enter
+check "Dock order"
+check "Mimestream"
 enter
 approval
 key "install"
@@ -556,8 +623,40 @@ completed
 if {[file exists [file join $tmp .config mac-setup dock-backups]]} {error "Dock changed without confirmation"}
 puts stderr "ok  keeping Dock pins after approving the rest of setup"
 
-# The narrowest layout must still offer the complete detail viewer.
+# Restoring an exact backup never opens the editor.
+isolated --restore-dock dock.12345678 --dry-run
+begin
+category 1 1
+check "Restore saved Dock pins"
+enter
+check "Show plan"
+enter
+check "No changes made."
+completed
+puts stderr "ok  restore skips the Dock editor"
+
 set stty_init "rows 14 columns 40"
+isolated --only dock --dry-run
+begin
+category 1 1
+enter
+check "Dock order"
+key "r"
+check "Replace app"
+back
+check "Dock order"
+back
+category 1 1
+key " "
+check "0 of 1 selected"
+enter
+check "Nothing selected"
+key "q"
+check "Cancelled"
+completed
+puts stderr "ok  compact Dock picker, cancellation and bypassing the editor when unchecked"
+
+# The narrowest layout must still offer the complete detail viewer.
 isolated --only pref-tiling
 begin
 category 1 1

@@ -734,6 +734,57 @@ pass 'stopping during prerequisites goes directly to the remaining work'
 pass 'offer compatible Xcode releases without pulling in mas on older macOS'
 
 (
+    # An isolated app inventory, including an uninstalled selection, a
+    # protected app and an invalid file name. No user Dock reads or writes.
+    group_count=0; item_count=0; dock_restore=''
+    setup_group media Media
+    setup_item sound cask 1 'Sound' 'Sound.app'
+    setup_item blocked cask 1 'Blocked' 'Blocked.app'
+    setup_item other cask 0 'Other' 'Other.app'
+    setup_preferences_catalog
+    dock_dirs=("$tmp/Picker Apps")
+    for name in 'Pin One' 'Pin Two' $'Bad\nTitle' $'\033[2J' 'Finder'; do
+        p="${dock_dirs[0]}/$name.app/Contents"
+        mkdir -p "$p/MacOS"; touch "$p/Info.plist" "$p/MacOS/app"; chmod +x "$p/MacOS/app"
+    done
+    dock_defaults=('Pin One' 'Pin Two' 'Missing'); dock_apps=("${dock_defaults[@]}")
+    setup_check_item() { if [[ ${id[$1]} == blocked ]]; then return 11; fi; return 0; }
+    [[ $(setup_dock_names | LC_ALL=C sort -u) == $'Blocked\nMissing\nOther\nPin One\nPin Two\nSound' ]]
+    ui_start() { frame=''; vx=0; vy=0; vw=76; vh=24; first=5; last=20; foot=23; }
+    ui_show() {
+        (( step < ${#presses[@]} )) || fail 'unexpected Dock screen'
+        key=${presses[step]}; step=$((step+1))
+        case "$key" in
+            check-picker)
+                [[ "$count" == 2 && "$frame" == *Sound* && "$frame" == *Selected* &&
+                   "$frame" == *'Pin One'* ]] || fail 'wrong Dock candidates'
+                key=s ;;
+            check-empty) [[ "$frame" == *'No matching'* ]] || fail 'non-literal Dock search'; key=$'\177' ;;
+            check-missing) [[ "$frame" == *'Add or replace'* ]] || fail 'accepted all missing pins'; key=0 ;;
+        esac
+    }
+    edit() {
+        local step=0
+        local -a presses
+        presses=("$@")
+        ui_dock_editor || fail 'unexpected Dock cancel'
+        [[ "$step" == "${#presses[@]}" ]] || fail 'Dock editor exited early'
+    }
+    edit right d home d enter check-missing enter
+    [[ "${dock_apps[*]}" == "${dock_defaults[*]}" ]]
+    edit d a check-picker '*' check-empty o u n d enter left enter
+    [[ "${dock_apps[*]}" == 'Sound Pin Two Missing' ]]
+    plan[0]=new
+    setup_dock_target check
+    [[ "$dock_text" == 'Sound → Pin Two → Applications (grid)' ]]
+    setup_dock_target apply
+    [[ "$dock_text" == 'Pin Two → Applications (grid)' ]]
+    dock_apps=('Sound' 'Missing')
+    expect_status 11 setup_dock_target apply
+)
+pass 'Dock editor inventory, literal filtering, missing pins, reset and final bundle checks'
+
+(
     # Use a temporary preferences domain for the native macOS round trip.
     HOME="$tmp/dock home"; mkdir "$HOME"
     scratch="$tmp/dock-stage"; mkdir "$scratch"
@@ -809,6 +860,17 @@ PLIST
     [[ $restarted == 2 && $(plist_value persistent-apps.0.tile-type) == spacer-tile && $(plist_value keep-this) == preserved ]]
     [[ $(plist_value persistent-apps.0.tile-data.book) == AQID ]]
     dock_restore=''
+    # A different bundle with the same name must not slip past confirmation.
+    (
+        dock_dirs=("$tmp/priority" "${dock_dirs[@]}")
+        setup_input() {
+            mkdir -p "${dock_dirs[0]}/Fixture Player.app"
+            cp -R "$fixture" "${dock_dirs[0]}/Fixture Player.app/"
+            reply=dock
+        }
+        expect_status 11 setup_task dock > "$tmp/changed-bundle"
+        [[ $restarted == 2 && $(plist_value persistent-apps.0.tile-type) == spacer-tile ]]
+    )
     # Pin changes between the prompt and approval must cancel the write.
     setup_input() {
         defaults write "$local_prefs" persistent-apps -array
