@@ -1,5 +1,5 @@
 #!/usr/bin/expect -f
-# Exercise Gum in a private home. Only the folder tests can write to that home.
+# Exercise Gum in a private home. Never install real packages.
 set timeout 20
 cd [file join [file dirname [info script]] ..]
 set env(TERM) xterm-256color
@@ -379,6 +379,46 @@ check "Setup complete"
 check "2 completed"
 completed
 puts stderr "ok  scoped pages, full plan and the next group"
+
+# Exercise the real package runner with a formula that waits for a key.
+# A captured prompt would time out before Expect can send its answer.
+spawn /bin/bash -c {
+    source ./install.sh || exit 1
+    cat > "$HOME/fixture-brew" <<'BREW'
+#!/bin/bash
+[[ "$*" == "list --formula git" ]] && exit 1
+[[ "$*" == "install --formula git" && -t 0 && -t 1 && -t 2 ]] || exit 91
+[[ "$HOMEBREW_NO_INSTALL_CLEANUP" == 1 && "$HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK" == 1 ]] || exit 92
+printf 'Git requires dependencies. Proceed? [y/n] '
+IFS= read -rsn 1 answer || exit 93
+if [[ "$answer" != y ]]; then printf '\nDeclined dependencies\n' >&2; exit 1; fi
+printf '\nDownloading Git dependencies\n' >&2
+BREW
+    chmod +x "$HOME/fixture-brew" || exit 1
+    setup_check_package() { return 0; }
+    setup_requirements() { brew_bin="$HOME/fixture-brew"; }
+    setup_main --only git
+    exit $?
+} setup-brew
+begin
+category 1 1
+check "brew install --formula git"
+enter
+approval
+key "install"
+enter
+check "Git requires dependencies. Proceed? \[y/n\]"
+key "n"
+check "Declined dependencies"
+check "Retry this step"
+enter
+check "Git requires dependencies. Proceed? \[y/n\]"
+key "y"
+check "Downloading Git dependencies"
+check "Setup complete"
+check "1 completed"
+completed
+puts stderr "ok  visible Homebrew dependency confirmation, decline, retry and single-key approval"
 
 # Drive the real recovery menu after a failed first attempt.
 spawn /bin/bash -c {

@@ -468,7 +468,7 @@ setup_dimensions() {
     fi
 }
 
-# Gum owns prompts, the document viewer and package spinners. Checklists use
+# Gum owns wizard prompts and the document viewer. Checklists use
 # one terminal frame so the focused row and its explanation move together.
 ui_restore() {
     if [[ -n "${saved_tty:-}" ]]; then
@@ -1761,15 +1761,10 @@ setup_brew_package() {
         printf '  Already installed via Homebrew.\n'
         return 0
     fi
-    # Casks may request administrator access. Leave their terminal attached.
-    if [[ "$type" == formula && -n "${gum_bin:-}" ]]; then
-        HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-            "$gum_bin" spin --show-error --spinner dot --spinner.foreground 6 \
-            --title "Installing $token" -- "$brew_bin" install --formula "$token"
-    else
-        HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-            "$brew_bin" install "--$type" "$token"
-    fi
+    # Homebrew can ask about dependencies even for a formula such as Git.
+    # A spinner captures the question while Brew still waits on the terminal.
+    HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+        "$brew_bin" install "--$type" "$token"
 }
 
 # Pin new checkouts. Existing checkouts are user-owned and never reset.
