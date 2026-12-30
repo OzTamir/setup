@@ -90,7 +90,7 @@ proc isolated {args} {
         setup_requirements() { return 0; }
         setup_run_item() {
             case "${id[$1]}" in
-                code-dir|notion) return 0 ;;
+                code-dir|omz|notion|vlc|pref-dark) return 0 ;;
                 *) exit 92 ;;
             esac
         }
@@ -353,6 +353,15 @@ check "0 completed"
 completed
 puts stderr "ok  clearing the last item"
 
+# Start with the README's pipe into bash, then cancel before any changes.
+spawn /bin/bash -c {cat install.sh | bash}
+check "Get started"
+back
+check "Cancelled"
+completed
+puts stderr "ok  piped bash opens the wizard without arguments"
+
+# One approval covers every stage, including those after an empty stage.
 isolated --only code-dir,notion
 begin
 category 1 2
@@ -369,16 +378,56 @@ check "Create ~/Code"
 key "q"
 check "Full plan"
 enter
+check "One approval covers the full plan."
+check "Developer tools"
+check "Applications"
+check "Includes Homebrew dependencies."
+check "Admin password"
 check "Type install to begin"
 key "install"
 enter
-check "Install 1 item on this Mac"
-check "Install "
-enter
+check "Developer tools"
+check "Applications"
 check "Setup complete"
 check "2 completed"
 completed
-puts stderr "ok  scoped pages, full plan and the next group"
+puts stderr "ok  scoped pages, full plan and automatic progress across an empty stage"
+
+isolated --only code-dir,omz,notion,vlc,pref-dark
+begin
+for {set n 1} {$n <= 5} {incr n} {
+    category $n 5
+    check "Space Toggle"
+    enter
+}
+approval
+key "install"
+enter
+foreach stage {"Developer tools" "Shell and prompt" "Applications" "Media and App Store" "Mac and accounts"} {
+    check $stage
+    check "Done"
+}
+check "Setup complete"
+check "5 completed"
+completed
+puts stderr "ok  all five stages finish after typing install once"
+
+set stty_init "rows 14 columns 40"
+isolated --only notion
+begin
+category 1 1
+enter
+approval
+key "installx"
+enter
+approval
+key "install"
+enter
+check "Applications"
+check "1 completed"
+completed
+set stty_init "rows 24 columns 80"
+puts stderr "ok  compact approval requires the exact word even when the first stages are empty"
 
 # Run through the real spinner without sending any dependency answers.
 # A failed formula must expose the error. Casks must keep a working TTY.
@@ -429,9 +478,6 @@ check "Fixture download failed"
 check "Retry this step"
 enter
 check "Installing git"
-check "Install 1 item on this Mac"
-check "Includes dependencies"
-enter
 check "Fixture app installer needs input"
 key "ok"
 enter

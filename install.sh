@@ -5,10 +5,10 @@
 setup_group() {
     case "$1" in
         dev|python|terminal) phase[group_count]=0 ;;
-        shell|version-control) phase[group_count]=1 ;;
+        shell) phase[group_count]=1 ;;
         everyday|assistants|utilities|work|editors) phase[group_count]=2 ;;
         media|store) phase[group_count]=3 ;;
-        desktop|tweaks|accounts) phase[group_count]=4 ;;
+        desktop|tweaks|version-control|accounts) phase[group_count]=4 ;;
         *) return 1 ;;
     esac
     group_id[group_count]=$1
@@ -401,7 +401,7 @@ setup_keep_reason() {
 }
 
 setup_preview() {
-    local i prev=-1 suffix info reason line about action note stage=${1:--1}
+    local i prev=-1 suffix info reason line about action note
     printf '\n  Mac setup   /   %s selected   ·   %s ready   ·   %s present   ·   %s preserved\n' \
         "$selected_count" "$ready" "$present" "$preserved"
     if (( need_clt )); then printf '  Check Apple Command Line Tools and install if missing.\n'; fi
@@ -410,7 +410,7 @@ setup_preview() {
         printf '  Homebrew installs required dependencies with each approved package.\n'
     fi
     for ((i=0; i<item_count; i++)); do
-        (( active[i] && (stage < 0 || phase[group[i]] == stage) )) || continue
+        (( active[i] )) || continue
         if (( prev != group[i] )); then
             prev=${group[i]}
             printf '\n  %s\n' "${title[prev]}"
@@ -436,13 +436,13 @@ setup_preview() {
             if [[ ${plan[i]} == new ]]; then printf '      Replacing pins requires separate approval.\n'; fi
             # The editable draft may contain unavailable apps. Only show
             # the resolved pins here, even in the expanded plan.
-            if [[ ${2:-} == explain && ${plan[i]} == new ]]; then
+            if [[ ${1:-} == explain && ${plan[i]} == new ]]; then
                 setup_explain "$i" || return 1
                 printf '      %s\n\n' "$note"
             fi
             continue
         fi
-        if [[ ${2:-} == explain && ${plan[i]} == new ]]; then
+        if [[ ${1:-} == explain && ${plan[i]} == new ]]; then
             setup_explain "$i" || return 1
             printf '      %s\n' "$about"
             while IFS= read -r line; do printf '      %s%s%s\n' "$accent" "$line" "$plain"; done <<< "$action"
@@ -1375,9 +1375,9 @@ setup_category() {
 }
 
 setup_details() {
-    local stage=$1 status
+    local status
     setup_leave_screen
-    if setup_preview "$stage" explain | setup_pager; then return 0; else status=$?; fi
+    if setup_preview explain | setup_pager; then return 0; else status=$?; fi
     (( status == 1 )) || setup_ui_error "$status"
 }
 
@@ -1527,10 +1527,10 @@ setup_review() {
         ui_show
         case "$key" in
             enter) choice=continue; return 0 ;;
-            i|I|'?') setup_details -1 ;;
+            i|I|'?') setup_details ;;
             up|k) if (( focus_row > 0 )); then focus_row=$((focus_row-1)); fi ;;
             down|j) if (( focus_row+1 < n )); then focus_row=$((focus_row+1)); fi ;;
-            e|E|space) if (( focus_row < total )); then choice=edit; return 0; else setup_details -1; fi ;;
+            e|E|space) if (( focus_row < total )); then choice=edit; return 0; else setup_details; fi ;;
             back|left) choice=back; return 0 ;;
             q|Q) choice=quit; return 0 ;;
         esac
@@ -1648,9 +1648,23 @@ setup_fetch_brew() {
         printf 'Homebrew installer checksum mismatch. Stopping.\n' >&2
         return 1
     fi
-    # Upstream handles sudo and the Command Line Tools dialog on fresh Macs.
-    (unset NONINTERACTIVE CI; /bin/bash "$file")
+    setup_run_brew_installer "$file"
 }
+
+setup_brew_sudo() { /usr/bin/sudo "$@"; }
+
+setup_run_brew_installer() (
+    # Homebrew's unattended mode checks sudo without prompting. Authenticate
+    # on the terminal first and expire only a ticket we obtained ourselves.
+    if [[ -z "${HOMEBREW_NO_SUDO:-}" && -z "${SUDO_ASKPASS:-}" ]] &&
+        ! setup_brew_sudo -n -v 2>/dev/null; then
+        printf '  Homebrew needs administrator access to install in /opt/homebrew.\n'
+        setup_brew_sudo -v || exit 1
+        trap 'setup_brew_sudo -k' EXIT
+    fi
+    unset INTERACTIVE CI
+    NONINTERACTIVE=1 /bin/bash "$1"
+)
 
 setup_tools_ready() {
     /usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/xcrun --find git >/dev/null 2>&1
@@ -1665,7 +1679,7 @@ setup_requirements() {
             return 1
         fi
         if [[ ! -e "$prefix" ]]; then
-            printf '\nInstalling Homebrew. Follow the prompts from Homebrew and Apple.\n'
+            printf '\nInstalling Homebrew. macOS may ask for your password.\n'
             setup_fetch_brew && [[ -f "$brew_bin" && -x "$brew_bin" ]] || return 1
         fi
         "$brew_bin" --version || return 1
@@ -1765,7 +1779,7 @@ setup_brew_package() {
         printf '  Already installed via Homebrew.\n'
         return 0
     fi
-    # Group approval includes dependencies. Scope this to the install command,
+    # Plan approval includes dependencies. Scope this to the install command,
     # including on older Brew versions that opt in to prompts with HOMEBREW_ASK.
     brew_install=(/usr/bin/env -u HOMEBREW_ASK HOMEBREW_NO_ASK=1
         HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
@@ -2293,10 +2307,10 @@ Enable Starship through ~/.config/mac-setup/init.zsh.'
             note='Setup includes mas when a selected App Store app needs it.' ;;
         amphetamine) about='Keep this Mac awake during long jobs.'
             action='mas get 937984704'
-            note='Sign in to the App Store or defer this download.' ;;
+            note='Sign in to the App Store before installing.' ;;
         xcode) about='Build and debug Apple apps with the full Xcode IDE.'
             action='mas get 497799835'
-            note="Large App Store download for macOS $xcode_min_os or later. Sign in or get it later." ;;
+            note="Large download for macOS $xcode_min_os or later. Requires App Store sign-in." ;;
         pref-dark) about='Give macOS and supported apps a dark appearance.' ;;
         pref-scroll) about='Reverse the default scrolling direction for this user.' ;;
         pref-recents) about='Hide the recent apps section while keeping your Dock pins.' ;;
@@ -2417,75 +2431,62 @@ setup_input() {
 }
 
 setup_gate() {
-    local stage=$1 count=$2 key hint text i line y names='' noun=items
-    local -a wrapped
-    if (( count == 1 )); then noun=item; fi
+    local i stage y count noun=items reply input_indent prompts='' store=0
+    local -a counts wrapped
     for ((i=0; i<item_count; i++)); do
-        [[ ${plan[i]} == new ]] && (( phase[group[i]] == stage )) || continue
-        setup_option_label "${id[i]}" "${label[i]}"
-        names="${names:+$names, }$text"
-    done
-    if (( !started )); then
-        ui_start 2 Confirm
-        y=$first
-        ui_put "$y" 2 255 'Ready to install?' 233 0 1
-        ui_put "$((y+2))" 2 153 "First up · ${stages[stage]}"
-        ui_wrap "$((vw-6))" "$names"
-        y=$((y+3))
-        for line in "${wrapped[@]}"; do
-            if (( y >= last-4 )); then
-                ui_put "$y" 2 248 'See Review for the full list.'
-                break
-            fi
-            ui_put "$y" 2 252 "  $line" 235 "$((vw-2))"
-            y=$((y+1))
-        done
-        if (( y+1 < last-2 )); then
-            ui_put "$((y+1))" 2 248 'Each group asks for approval.'
-            if (( need_brew && y+2 < last-2 )); then ui_put "$((y+2))" 2 248 'Includes Homebrew dependencies.'; fi
-        fi
-        local input_indent=$((vx+1))
-        ui_footer 'Esc  Review' 'Install'
-        # Return the tty to Gum before collecting deliberate typed approval.
-        ui_restore
-        printf '%s\033[0m\033[?25h\033[%d;%dH' "$frame" "$((vy+last-2))" 1
-        if ! setup_input 'Type install to begin' 'Enter or Esc returns to review' || [[ "$reply" != install ]]; then
-            choice=back
-            return 0
-        fi
-        started=1
-        choice=install
-        return 0
-    fi
-    while :; do
-        ui_start 3 Installation
-        y=$first
-        ui_put "$y" 2 255 "${stages[stage]}" 233 0 1
-        hint="Install $count $noun on this Mac"
-        if (( need_brew && vw >= ${#hint}+28 )); then hint+='  ·  Includes dependencies'; fi
-        ui_put "$((y+1))" 2 115 "$hint"
-        ui_wrap "$((vw-6))" "$names"
-        y=$((y+3))
-        for line in "${wrapped[@]}"; do
-            if (( y >= last )); then ui_put "$y" 2 153 'I  See full list'; break; fi
-            ui_put "$y" 2 252 "  $line" 235 "$((vw-2))"
-            y=$((y+1))
-        done
-        hint='Esc Pause    I Details    S Skip group'
-        if (( vw < 58 )); then hint='Esc  I Info  S Skip'; fi
-        ui_footer "$hint" 'Install'
-        ui_show
-        case "$key" in
-            i|I|'?') setup_details "$stage" ;;
-            back)
-                setup_leave_screen
-                printf '\n  %sFinish later?%s  Completed steps stay in place.\n\n' "$bold" "$plain"
-                setup_options 2 'Return to setup|continue' 'Show remaining work and exit|stop'
-                if [[ "$choice" == stop ]]; then return 0; fi ;;
-            s|S) choice=skip; return 0 ;;
-            enter) choice=install; return 0 ;;
+        [[ ${plan[i]} == new ]] || continue
+        stage=${phase[group[i]]}
+        counts[stage]=$((counts[stage]+1))
+        case "${id[i]}" in
+            xcode|amphetamine) store=1 ;;
+            git-identity) prompts+='Git name and email · ' ;;
+            gh-login) prompts+='GitHub sign-in · ' ;;
+            dock) prompts+='Dock confirmation · ' ;;
         esac
     done
+    if (( store )); then prompts="App Store sign-in · $prompts"; fi
+    if (( need_clt || store )); then prompts="Admin password · $prompts"; fi
+
+    ui_start 2 Confirm
+    y=$first
+    if (( ready == 1 )); then noun=item; fi
+    ui_put "$y" 2 255 'Ready to install?' 233 0 1
+    ui_put "$y" "$((vw-10))" 115 "$ready $noun"
+    ui_put "$((y+1))" 2 248 'One approval covers the full plan.'
+    y=$((y+2))
+    if (( last-y > ${#counts[@]}+4 )); then y=$((y+1)); fi
+    for stage in "${!counts[@]}"; do
+        count=${counts[stage]}
+        ui_put "$y" 2 153 "  ${stages[stage]}" 235 "$((vw-2))"
+        ui_put "$y" "$((vw-${#count}-2))" 255 "$count" 235 0 1
+        y=$((y+1))
+    done
+    if (( last-y > 4 )); then y=$((y+1)); fi
+    if (( need_brew )); then
+        ui_put "$y" 2 248 'Includes Homebrew dependencies.'
+        y=$((y+1))
+    fi
+    if [[ -n "$prompts" ]] && (( y < last-2 )); then
+        ui_wrap "$((vw-2))" "${prompts% · }"
+        if (( y+1+${#wrapped[@]} <= last-2 )); then
+            ui_put "$y" 2 153 'Steps that may need your input' 233 0 1
+            for i in "${!wrapped[@]}"; do
+                y=$((y+1))
+                ui_put "$y" 2 248 "${wrapped[i]}"
+            done
+        else
+            ui_put "$y" 2 248 'Some steps may need your input.'
+        fi
+        y=$((y+1))
+    fi
+
+    if (( y < last-2 )); then y=$((y+1)); fi
+    input_indent=$((vx+1))
+    ui_footer 'Esc  Review' 'Install'
+    # Return the tty to Gum before collecting deliberate typed approval.
+    ui_restore
+    printf '%s\033[0m\033[?25h\033[%d;%dH' "$frame" "$((vy+y))" 1
+    setup_input 'Type install to begin' 'Enter or Esc returns to review' && [[ "$reply" == install ]]
 }
 
 setup_recover() {
@@ -2548,10 +2549,13 @@ setup_finish() {
 }
 
 setup_apply() {
-    local i stage n size dep block status deferred started=0 stopped=0 unavailable=' '
+    local i stage n size dep block status deferred choice stopped=0 unavailable=' '
     local -a todo
     todo=()
-    for ((stage=0; stage<5; stage++)); do
+    if (( !ready )); then setup_finish; return $?; fi
+    setup_gate || return 3
+    setup_leave_screen
+    for ((stage=0; stage<${#stages[@]}; stage++)); do
         size=0
         for ((i=0; i<item_count; i++)); do
             [[ ${plan[i]} == new ]] && (( phase[group[i]] == stage )) || continue
@@ -2564,23 +2568,14 @@ setup_apply() {
         done
         (( size )) || continue
         setup_needs "$stage"
-        setup_gate "$stage" "$size"
-        case "$choice" in
-            back) return 3 ;;
-            stop) break ;;
-            install|skip) ;;
-            *) return 2 ;;
-        esac
-        setup_leave_screen
-        if [[ "$choice" == install ]]; then
-            while :; do
-                if setup_requirements; then break; else status=$?; fi
-                [[ "$choice" != stop ]] || break
-                setup_recover 'Prerequisites' "$status" 'Check the network, administrator access and Apple Software Update.'
-                [[ "$choice" == retry ]] || break
-                choice=install
-            done
-        fi
+        while :; do
+            # A previous step's recovery choice must not affect this stage.
+            choice=''
+            if setup_requirements; then break; else status=$?; fi
+            [[ "$choice" != stop ]] || break
+            setup_recover 'Prerequisites' "$status" 'Check the network, administrator access and Apple Software Update.'
+            [[ "$choice" == retry ]] || break
+        done
         if [[ "$choice" == stop ]]; then break; fi
         if [[ "$choice" == skip ]]; then
             for ((i=0; i<item_count; i++)); do
@@ -2655,7 +2650,7 @@ setup_main() {
     local -a group_id title group id kind picked initial active label app requires phase stages plan remembered
     remembered=()
     local brew_bin=/opt/homebrew/bin/brew gum_bin='' rows cols width xcode_min_os
-    stages=('Developer tools' 'Shell and Git' 'Applications' 'Media and App Store' 'Mac and accounts')
+    stages=('Developer tools' 'Shell and prompt' 'Applications' 'Media and App Store' 'Mac and accounts')
     export PATH=/usr/bin:/bin:/usr/sbin:/sbin
     unset CDPATH
     setup_catalog || return 1
@@ -2770,10 +2765,6 @@ setup_catalog() {
     setup_item starship formula 0 'Starship binary'
     setup_item prompt task 1 'One-line Starship prompt with bracketed branch and runtimes' '' starship
 
-    setup_group version-control 'Git settings'
-    setup_item git-ignore task 1 'Global ignore file for OS and build artifacts'
-    setup_item git-identity task 1 'Ask locally for missing Git name and email'
-
     setup_group editors 'Code editors'
     setup_item grok-build-app cask 1 'Cursor (Grok Build)' 'Grok Build.app'
     setup_item sublime-text cask 1 'Sublime Text' 'Sublime Text.app'
@@ -2824,6 +2815,11 @@ setup_catalog() {
     setup_item xcode task 1 'Full Xcode (large download, requires App Store sign-in)' 'Xcode.app' mas
 
     setup_preferences_catalog
+    # Leave personal input until the selected apps and settings have run.
+    setup_group version-control 'Git settings'
+    setup_item git-ignore task 1 'Global ignore file for OS and build artifacts'
+    setup_item git-identity task 1 'Ask locally for missing Git name and email'
+
     setup_group accounts 'GitHub sign-in'
     setup_item gh-login task 1 'Offer GitHub browser login with gh' '' gh
 }
@@ -2920,21 +2916,14 @@ IGNORE
 }
 
 setup_store() {
-    local bundle=$1 number=$2 reply
+    local bundle=$1 number=$2
     if [[ -d "/Applications/$bundle" || -d "$HOME/Applications/$bundle" ]]; then
         printf '  Already installed.\n'
         return 0
     fi
-    printf '  Sign in to the App Store to get %s.\n' "$bundle"
-    setup_dimensions
-    setup_options 2 'Do this later|later' 'Get from the App Store|get'
-    if [[ "$choice" != get ]]; then
-        deferred=1
-        setup_remind "Get $bundle later at https://apps.apple.com/app/id$number"
-        return 0
-    fi
+    printf '  Getting %s from the App Store. Sign in if prompted.\n' "$bundle"
     if mas get "$number"; then return 0; fi
-    setup_remind "Check App Store sign-in or install $bundle at https://apps.apple.com/app/id$number"
+    printf '  Check App Store sign-in or install %s at https://apps.apple.com/app/id%s\n' "$bundle" "$number"
     return 1
 }
 

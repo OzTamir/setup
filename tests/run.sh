@@ -37,7 +37,7 @@ stages=(Dev Shell Apps Creative System)
 setup_dimensions() { rows=24; cols=80; }
 setup_options() { choice=get; }
 setup_input() { reply=''; }
-setup_gate() { choice=install; }
+setup_gate() { return 0; }
 expect_status() {
     local want=$1 got=0; shift
     "$@" || got=$?
@@ -74,6 +74,32 @@ pass 'all dependencies are defined and ordered'
     [[ "${active[*]}" == '0 1 1' && $need_brew == 0 ]]
 )
 pass 'pruned dependencies, skip independent failures and retry IDs'
+
+(
+    # Skip a failed prerequisite and then a failed item. Neither choice may
+    # carry over to another stage, and Git identity must wait for downloads.
+    setup_only code-dir,omz,notion,vlc,pref-dark,git-identity
+    setup_check_item() { return 0; }
+    setup_resolve; setup_scan
+    gates=0; checks=''; ran=''
+    setup_gate() {
+        gates=$((gates+1))
+        [[ $need_brew == 1 && -z "$checks" ]] || fail 'expected one full-plan approval before any changes'
+    }
+    setup_requirements() {
+        checks+="$stage"
+        [[ $stage != 1 ]]
+    }
+    setup_options() { choice=skip; }
+    setup_run_item() {
+        ran+=" ${id[$1]}"
+        [[ ${id[$1]} != notion ]]
+    }
+    expect_status 1 setup_apply > "$tmp/stages"
+    [[ $gates == 1 && $checks == 01234 && $ran == ' code-dir notion vlc pref-dark git-identity' ]]
+    grep -q -- '--only omz,notion' "$tmp/stages"
+)
+pass 'one approval, independent recovery across stages and late Git identity'
 
 (
     # Exercise the recovery prompt and retry loop with one failed folder creation.
@@ -247,17 +273,18 @@ pass 'mocked default installation twice, shell wiring and stable Python resoluti
 
 (
     todo=()
-    deferred=0
-    setup_options() { choice=later; }
-    mas() { fail 'mas called after deferral'; }
+    setup_options() { fail 'second confirmation for approved App Store app'; }
+    mas() { echo "$*" >> "$tmp/mas"; [[ $2 == 12345 ]]; }
     setup_store MissingFixture.app 12345
-    [[ $deferred == 1 && ${todo[0]} == *id12345 ]]
+    expect_status 1 setup_store OtherFixture.app 54321 > "$tmp/store-failure"
+    [[ $(cat "$tmp/mas") == $'get 12345\nget 54321' ]]
+    grep -q 'Check App Store sign-in.*id54321' "$tmp/store-failure"
     setup_profile 'test link' 2>/dev/null
     setup_profile 'test link' 2>/dev/null
-    [[ ${#todo[@]} == 2 ]]
+    [[ ${#todo[@]} == 1 ]]
     [[ $(cat "$HOME/.zshrc") != *'test link'* ]]
 )
-pass 'deferred App Store installs and profile follow-ups'
+pass 'approved App Store installs, sign-in failure and profile follow-ups'
 
 (
     todo=()
@@ -310,6 +337,7 @@ pass 'refused a corrupt Gum archive'
     setup_resolve
     setup_scan
     [[ $preserved == 5 && $ready == 0 && $need_brew == 0 ]]
+    setup_gate() { fail 'approval for preserved files'; }
     setup_requirements() { fail 'unexpected prerequisite install'; }
     setup_run_item() { fail 'unexpected writes'; }
     setup_apply > "$tmp/conflicts"
@@ -694,6 +722,41 @@ pass 'Git settings remain independently selectable without Homebrew Git'
 pass 'retrying Git identity discards answers from a failed attempt'
 
 (
+    unset NONINTERACTIVE HOMEBREW_NO_SUDO SUDO_ASKPASS
+    export INTERACTIVE=1 CI=1
+    log="$tmp/bootstrap-log"
+    setup_brew_sudo() {
+        echo "$*" >> "$log"
+        case "$*" in
+            '-n -v') [[ $auth == cached ]] ;;
+            -v) [[ $auth != cancelled ]] ;;
+            -k) return 0 ;;
+            *) exit 90 ;;
+        esac
+    }
+    cat > "$tmp/bootstrap" <<'BOOTSTRAP'
+[[ $NONINTERACTIVE == 1 && -z $INTERACTIVE && -z $CI ]] || exit 91
+echo install >> "$0-log"
+exit "$result"
+BOOTSTRAP
+    export result=0
+    auth=fresh
+    setup_run_brew_installer "$tmp/bootstrap"
+    [[ $(cat "$log") == $'-n -v\n-v\ninstall\n-k' ]]
+    [[ -z ${NONINTERACTIVE+x} && $INTERACTIVE == 1 && $CI == 1 ]]
+    : > "$log"; auth=cached
+    setup_run_brew_installer "$tmp/bootstrap"
+    [[ $(cat "$log") == $'-n -v\ninstall' ]]
+    : > "$log"; auth=cancelled
+    expect_status 1 setup_run_brew_installer "$tmp/bootstrap"
+    [[ $(cat "$log") == $'-n -v\n-v' ]]
+    : > "$log"; auth=fresh; result=73
+    expect_status 73 setup_run_brew_installer "$tmp/bootstrap"
+    [[ $(cat "$log") == $'-n -v\n-v\ninstall\n-k' ]]
+)
+pass 'unattended Homebrew bootstrap, cancelled authentication and sudo cleanup'
+
+(
     HOME="$tmp/brew-home"; mkdir "$HOME"
     need_brew=1; need_clt=0
     brew_bin="$tmp/partial/bin/brew"
@@ -728,6 +791,7 @@ pass 'stopping during prerequisites goes directly to the remaining work'
 
 (
     setup_only xcode
+    setup_gate() { fail 'approval for a reminder'; }
     setup_check_package() { [[ $1 == mas ]] || fail 'unexpected dependency'; }
     setup_check_app() { return "$app_status"; }
     sw_vers() { printf '%s\n' "$os"; }
@@ -867,7 +931,7 @@ PLIST
     setup_main --restore-dock "$dock_restore" --dry-run > "$tmp/restore-preview"
     grep -q "Restore apps and stacks from $dock_restore" "$tmp/restore-preview"
     (
-        setup_gate() { choice=stop; }
+        setup_requirements() { choice=stop; return 1; }
         setup_scan
         expect_status 1 setup_apply > "$tmp/paused-restore"
         grep -q -- "rerun with --restore-dock $dock_restore" "$tmp/paused-restore"
