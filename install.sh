@@ -158,10 +158,13 @@ setup_bootstrap_gum() {
 # Read-only probes. 0 = missing, 10 = present, 11 = conflicting or incomplete, 12 = manual.
 # Never launch a discovered binary. In particular /usr/bin/git can be a CLT stub.
 setup_check_app() {
-    local bundle=$1 path binary
+    local bundle=$1 expected_id=${2:-} path binary
     for path in "/Applications/$bundle" "$HOME/Applications/$bundle"; do
         [[ -e "$path" || -L "$path" ]] || continue
         [[ -f "$path/Contents/Info.plist" ]] || return 11
+        if [[ -n "$expected_id" ]]; then
+            [[ $(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$path/Contents/Info.plist" 2>/dev/null) == "$expected_id" ]] || return 11
+        fi
         for binary in "$path/Contents/MacOS/"*; do
             if [[ -f "$binary" && -x "$binary" ]]; then return 10; fi
         done
@@ -172,10 +175,12 @@ setup_check_app() {
 
 setup_check_package() {
     local token=$1 type=$2 bundle=${3:-} command_name=$1
-    local prefix=${brew_bin%/bin/brew} path rack receipt
+    local prefix=${brew_bin%/bin/brew} path rack receipt expected_id=''
     local -a bins links
     if [[ -n "$bundle" ]]; then
-        setup_check_app "$bundle" || return $?
+        # Plotly also ships orca.app, which can occupy the same path.
+        if [[ "$token" == orca ]]; then expected_id=com.stablyai.orca; fi
+        setup_check_app "$bundle" "$expected_id" || return $?
         # These casks also link a CLI. An unrelated CLI is not the app.
         links=()
         case "$token" in
@@ -186,6 +191,12 @@ setup_check_package() {
                 links=(cursor grok-build) ;;
             sublime-text) links=(subl) ;;
             visual-studio-code) links=(code code-tunnel) ;;
+            orca)
+                # Without a verified app, preserve any existing release or RC.
+                for path in "$prefix/Caskroom/orca" "$prefix/Caskroom/orca@rc"; do
+                    if [[ -e "$path" || -L "$path" ]]; then return 11; fi
+                done
+                links=(orca) ;;
             vlc|openscreen) links=("$token") ;;
             rex-app) links=(rex) ;;
             openlogi) links=(openlogi) ;;
@@ -1771,11 +1782,20 @@ setup_identity() {
     fi
 }
 
+# Keep short menu IDs separate from the full cask names used by Homebrew.
+setup_brew_name() {
+    case "$1" in
+        orca) brew_name=stablyai/orca/orca ;;
+        *) brew_name=$1 ;;
+    esac
+}
+
 setup_brew_package() {
-    local token=$1 type=$2 bundle=$3
+    local token=$1 type=$2 bundle=$3 brew_name
     local -a brew_install
     setup_check_package "$token" "$type" "$bundle" || return $?
-    if "$brew_bin" list "--$type" "$token" >/dev/null 2>&1; then
+    setup_brew_name "$token"
+    if "$brew_bin" list "--$type" "$brew_name" >/dev/null 2>&1; then
         printf '  Already installed via Homebrew.\n'
         return 0
     fi
@@ -1783,7 +1803,7 @@ setup_brew_package() {
     # including on older Brew versions that opt in to prompts with HOMEBREW_ASK.
     brew_install=(/usr/bin/env -u HOMEBREW_ASK HOMEBREW_NO_ASK=1
         HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-        "$brew_bin" install "--$type" "$token")
+        "$brew_bin" install "--$type" "$brew_name")
     if [[ "$type" == formula && -n "${gum_bin:-}" ]]; then
         # Never leave a hidden formula prompt waiting on the user's keyboard.
         "$gum_bin" spin --show-error --spinner dot --spinner.foreground 6 \
@@ -2156,13 +2176,15 @@ setup_preference_values() {
 
 # Display text only. Commands are never interpreted or used to apply changes.
 setup_explain() {
-    local key type plugin
+    local key type plugin brew_name
     local -a pref_args
     about=''; action=''; note=''
     [[ ${1:-} =~ ^(0|[1-9][0-9]*)$ ]] || return 1
     key=${id[$1]:-}; type=${kind[$1]:-}
     case "$type" in
-        formula|cask) action="brew install --$type $key" ;;
+        formula|cask)
+            setup_brew_name "$key"
+            action="brew install --$type $brew_name" ;;
         manual) action='Add a reminder to the final checklist.' ;;
         task) ;;
         *) return 1 ;;
@@ -2265,6 +2287,8 @@ Enable Starship through ~/.config/mac-setup/init.zsh.'
             note='Sign in separately to access your account.' ;;
         codex) about='Work on code with Codex from Terminal.'
             note='Installs the CLI. Run codex to complete sign-in.' ;;
+        orca) about='Run AI coding agents side by side in separate Git worktrees.'
+            note="Uses StablyAI's Homebrew tap and includes the orca command." ;;
         google-gemini) about='Use Google Gemini from a native Mac app.'
             note='Connect your Google account in the app.' ;;
         fluidvoice) about='Dictate text with local speech recognition.'
@@ -2779,8 +2803,9 @@ setup_catalog() {
     setup_item tailscale-app cask 1 'Tailscale' 'Tailscale.app'
 
     setup_group assistants 'AI and voice tools'
-    setup_item chatgpt cask 1 'ChatGPT' 'ChatGPT.app'
+    setup_item chatgpt cask 1 'ChatGPT desktop' 'ChatGPT.app'
     setup_item codex cask 1 'Codex CLI'
+    setup_item orca cask 1 'Orca' 'Orca.app'
     setup_item google-gemini cask 1 'Google Gemini' 'Gemini.app'
     setup_item fluidvoice cask 1 'FluidVoice' 'FluidVoice.app'
     setup_item rex-app cask 1 'Rex' 'Rex.app'

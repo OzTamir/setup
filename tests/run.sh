@@ -190,6 +190,7 @@ FAKE
     expect_status 11 setup_check_app Dangling.app
     setup_brew_package missing cask Missing.app
     setup_brew_package test-formula formula ''
+    setup_brew_package orca cask FixtureOrca.app
     [[ "$HOMEBREW_ASK" == 1 && -z "${HOMEBREW_NO_ASK+x}" ]]
     diff -u "$HOME/brew-log" - <<'EXPECTED'
 list --formula present ask=1 no_ask=unset
@@ -197,9 +198,32 @@ list --cask missing ask=1 no_ask=unset
 install --cask missing ask=unset no_ask=1
 list --formula test-formula ask=1 no_ask=unset
 install --formula test-formula ask=unset no_ask=1
+list --cask stablyai/orca/orca ask=1 no_ask=unset
+install --cask stablyai/orca/orca ask=unset no_ask=1
 EXPECTED
 )
 pass 'skip installed packages and scope automatic dependency approval to installs'
+
+(
+    brew_bin="$tmp/orca/bin/brew"
+    bundle=FixtureOrca.app
+    contents="$HOME/Applications/$bundle/Contents"
+    mkdir -p "$contents/MacOS"
+    cp /usr/bin/true "$contents/MacOS/Orca"
+    /usr/bin/plutil -create xml1 "$contents/Info.plist"
+    /usr/bin/plutil -insert CFBundleIdentifier -string org.example.other "$contents/Info.plist"
+    expect_status 11 setup_check_package orca cask "$bundle"
+    /usr/bin/plutil -replace CFBundleIdentifier -string com.stablyai.orca "$contents/Info.plist"
+    expect_status 10 setup_check_package orca cask "$bundle"
+    for token in orca@rc orca; do
+        brew_bin="$tmp/receipt-$token/bin/brew"
+        rack="$tmp/receipt-$token/Caskroom/$token/.metadata"
+        mkdir -p "$rack"
+        touch "$rack/INSTALL_RECEIPT.json"
+        expect_status 11 setup_check_package orca cask MissingOrca.app
+    done
+)
+pass 'distinguish StablyAI Orca from unrelated apps and protect conflicting casks'
 
 (
     export HOME="$tmp/clean mac" XDG_CONFIG_HOME="$tmp/clean mac/.config"
@@ -562,6 +586,7 @@ pass 'dry-run report retains prerequisites, skips, protected items, reminders an
         setup_explain "$i" || fail "no explanation for $key"
         [[ -n $about && -n $action && -n $note && $action != *"$HOME"* ]] || fail "incomplete or private explanation for $key"
         case "${kind[i]}:$key" in
+            cask:orca) expected='brew install --cask stablyai/orca/orca' ;;
             formula:*|cask:*) expected="brew install --${kind[i]} $key" ;;
             task:pref-*) expected=$(setup_apply_preference "$key") ;;
             task:amphetamine) expected='mas get 937984704' ;;
@@ -609,6 +634,8 @@ BREW
             visual-studio-code) fixture_app='Visual Studio Code.app' ;;
             vlc) fixture_app=VLC.app ;;
             openscreen) fixture_app=Openscreen.app ;;
+            chatgpt) fixture_app=ChatGPT.app ;;
+            orca) fixture_app=Orca.app ;;
             *) continue ;;
         esac
         [[ ${kind[i]} == cask && ${picked[i]} == 1 && ${app[i]} == "$fixture_app" ]] ||
@@ -616,14 +643,14 @@ BREW
         setup_explain "$i"
         app_status=0
         dispatched=$(setup_run_item "$i")
-        [[ -n $about && -n $note && $action == "brew install --cask ${id[i]}" && $action == "$dispatched" ]] ||
+        [[ -n $about && -n $note && $action == "$dispatched" ]] ||
             fail "incorrect install explanation for ${id[i]}"
         app_status=10
         expect_status 10 setup_check_item "$i"
         expect_status 10 setup_brew_package "${id[i]}" cask "$fixture_app"
         checked=$((checked+1))
     done
-    [[ $checked == 5 ]] || fail 'missing editor, VLC or OpenScreen cask'
+    [[ $checked == 7 ]] || fail 'missing editor, media or AI cask'
     setup_only cursor
     setup_resolve
     [[ $selected_count == 1 && ${picked[grok_index]} == 1 ]] || fail 'cursor selector alias'
@@ -635,13 +662,14 @@ BREW
     legacy_status=0
     brew_bin="$tmp/link-check/bin/brew"
     mkdir -p "$tmp/link-check/bin"
-    for link in cursor grok-build subl code code-tunnel vlc openscreen obsidian betterdisplaycli blender; do
+    for link in cursor grok-build subl code code-tunnel vlc openscreen orca obsidian betterdisplaycli blender; do
         case "$link" in
             cursor|grok-build) cask=grok-build-app; fixture_app='Grok Build.app' ;;
             subl) cask=sublime-text; fixture_app='Sublime Text.app' ;;
             code|code-tunnel) cask=visual-studio-code; fixture_app='Visual Studio Code.app' ;;
             vlc) cask=vlc; fixture_app=VLC.app ;;
             openscreen) cask=openscreen; fixture_app=Openscreen.app ;;
+            orca) cask=orca; fixture_app=Orca.app ;;
             obsidian) cask=obsidian; fixture_app=Obsidian.app ;;
             betterdisplaycli) cask=betterdisplay; fixture_app=BetterDisplay.app ;;
             blender) cask=blender; fixture_app=Blender.app ;;

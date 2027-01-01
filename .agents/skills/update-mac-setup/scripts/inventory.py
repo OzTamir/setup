@@ -24,7 +24,9 @@ def catalog(lines):
         fields = line.rstrip("\n").split("\t")
         if len(fields) not in (5, 6) or fields[2] not in ("formula", "cask", "task", "manual"):
             raise SystemExit("Expected tab-separated output from install.sh --list.")
-        menu.add((fields[2], fields[1]))
+        # Homebrew's unqualified orca cask is Plotly's unrelated app.
+        token = "stablyai/orca/orca" if fields[1] == "orca" else fields[1]
+        menu.add((fields[2], token))
         if fields[1] == "grok-build-app":
             menu.update({("cask", "cursor"), ("app", "cursor")})
         if len(fields) == 6 and fields[5].endswith(".app"):
@@ -35,7 +37,7 @@ def catalog(lines):
 
 
 def packages():
-    # Reading receipts directly avoids auto-update, analytics and third-party taps.
+    # Read receipts locally. Only include default taps and the public Orca cask.
     for kind, tap, pattern in [
         ("formula", "homebrew/core", "Cellar/*/*/INSTALL_RECEIPT.json"),
         ("cask", "homebrew/cask", "Caskroom/*/.metadata/INSTALL_RECEIPT.json"),
@@ -46,8 +48,13 @@ def packages():
                 continue
             try:
                 data = json.loads(receipt.read_bytes())
-                if data["source"]["tap"] == tap and data["installed_on_request"] is True:
+                if data["installed_on_request"] is not True:
+                    continue
+                source = data["source"]["tap"]
+                if source == tap:
                     yield kind, token
+                elif (kind, token, source) == ("cask", "orca", "stablyai/orca"):
+                    yield kind, "stablyai/orca/orca"
             except (KeyError, TypeError, OSError, ValueError):
                 continue
 
@@ -69,9 +76,13 @@ def applications(menu):
                 continue
             try:
                 with (app / "Contents/Info.plist").open("rb") as stream:
-                    version = str(plistlib.load(stream).get("CFBundleShortVersionString"))
+                    info = plistlib.load(stream)
+                version = str(info.get("CFBundleShortVersionString"))
             except (OSError, ValueError, ExpatError, plistlib.InvalidFileException, AttributeError):
+                info = {}
                 version = ""
+            if normalized(name) == "orca" and info.get("CFBundleIdentifier") != "com.stablyai.orca":
+                continue
             yield name, version if VERSION.fullmatch(version) else ""
 
 
